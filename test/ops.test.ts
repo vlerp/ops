@@ -13,6 +13,8 @@ const env = {
 };
 delete (env as any).CLAUDECODE;
 delete (env as any).OPS_TAB;
+delete (env as any).TERM_PROGRAM;
+delete (env as any).TMUX;
 
 function ops(args: string[], tab?: string, stdin?: string) {
   const e: Record<string, string | undefined> = { ...env };
@@ -216,5 +218,29 @@ test("mcp server speaks JSON-RPC and names sessions uniquely", async () => {
     expect(w.result.content[0].text).toContain("please look");
     const bad = await call(a, ra, 7, "tools/call", { name: "send", arguments: { to: "bravo", kind: "nope" } });
     expect(bad.result.isError).toBe(true);
+    // The user answers an ask by telling any session; it relays their words and records who carried them.
+    const ask = ops(["ask", "ship the merge?"], "lander").out.match(/#(\d+)/)![1];
+    expect(ops(["answer", ask, "yes"], "lander").code).not.toBe(0);
+    const ans = await call(b, rb, 8, "tools/call", { name: "answer", arguments: { id: Number(ask), answer: "yes, merge" } });
+    expect(ans.result.content[0].text).toContain(`ask #${ask} closed`);
+    expect(ops(["asks", "--all"]).out).toContain("yes, merge (user via bravo)");
   } finally { a.kill(); b.kill(); }
 }, 30000);
+
+test("prompt hook shows each new open ask once per session", () => {
+  const q = ops(["ask", "use the new palette?"], "cinema").out.match(/#(\d+)/)![1];
+  const first = ops(["hook", "prompt"], undefined, JSON.stringify({ session_id: "s1" })).out;
+  expect(first).toContain(`#${q} from cinema: use the new palette?`);
+  expect(ops(["hook", "prompt"], undefined, JSON.stringify({ session_id: "s1" })).out).toBe("");
+  expect(ops(["hook", "prompt"], undefined, JSON.stringify({ session_id: "s2" })).out).toContain(`#${q}`);
+  ops(["answer", q, "no"]);
+});
+
+test("open inside a host app hands back the line to run in its own tab", () => {
+  const r = Bun.spawnSync(["bun", OPS, "open", "painter", "--in", dir, "paint"], { env: { ...env, TERM_PROGRAM: "someapp" } as any, cwd: dir });
+  const out = r.stdout.toString();
+  expect(out).toContain("runs inside someapp");
+  expect(out).toContain("painter");
+  const plain = Bun.spawnSync(["bun", OPS, "open", "painter", "--in", dir, "--dry-run"], { env: { ...env, TERM_PROGRAM: "iTerm.app" } as any, cwd: dir }).stdout.toString();
+  expect(plain).toContain("open: would run");
+});

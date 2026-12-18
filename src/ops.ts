@@ -21,7 +21,7 @@ function saveMachine(m: any) {
   mkdirSync(dirname(MACHINE_FILE), { recursive: true });
   writeFileSync(MACHINE_FILE, JSON.stringify(m, null, 2) + "\n");
 }
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 const HOME_OPS = dirname(DB_PATH);
 const KINDS = ["handoff", "request", "verdict", "note"];
 
@@ -77,6 +77,8 @@ function db(): Database {
   }
   add("asks", "updated_at", "TEXT");
   add("events", "from_tab", "TEXT");
+  add("asks", "answered_by", "TEXT");
+  d.exec("CREATE TABLE IF NOT EXISTS hook_seen(session TEXT PRIMARY KEY, last_ask INTEGER NOT NULL)");
   return (_db = d);
 }
 
@@ -178,17 +180,39 @@ function cmdAsks(args: string[]) {
     .all() as any[];
   if (!rows.length) return console.log(all ? "no asks" : "no open asks");
   for (const a of rows)
-    console.log(`#${a.id} [${a.status}] ${a.from_tab}: ${one(a.question)}${a.answer ? ` => ${one(a.answer)}` : ""}`);
+    console.log(`#${a.id} [${a.status}] ${a.from_tab}: ${one(a.question)}${a.answer ? ` => ${one(a.answer)}` : ""}${a.answered_by ? ` (${a.answered_by})` : ""}`);
+}
+
+// UserPromptSubmit hook: whenever the user types in any Claude Code session, asks opened since that
+// session last saw them are added to its context, so the user can answer right there.
+async function cmdHook(args: string[]) {
+  if (args[0] !== "prompt") die("usage: ops hook prompt");
+  let session = "";
+  try { session = JSON.parse(await stdinText()).session_id ?? ""; } catch {}
+  const d = db();
+  const open = d.query("SELECT id, from_tab, question FROM asks WHERE status = 'open' ORDER BY id").all() as any[];
+  if (!open.length) return;
+  const last = session ? ((d.query("SELECT last_ask FROM hook_seen WHERE session = ?").get(session) as any)?.last_ask ?? 0) : 0;
+  const fresh = open.filter((a) => a.id > last);
+  if (session) d.query("INSERT OR REPLACE INTO hook_seen(session, last_ask) VALUES(?, ?)").run(session, Math.max(last, ...open.map((a) => a.id)));
+  if (!fresh.length) return;
+  const older = open.length - fresh.length;
+  console.log(`ops: open asks for the user. Tell them about these. If the user answers one, call the ops answer tool with their words.`);
+  for (const a of fresh) console.log(`#${a.id} from ${a.from_tab}: ${one(a.question)}`);
+  if (older) console.log(`(${older} earlier ask${older > 1 ? "s" : ""} still open: asks tool)`);
 }
 
 function cmdAnswer(args: string[]) {
-  // Only the user (a plain terminal: no OPS_TAB, not inside Claude Code) or the producer closes asks.
+  // Asks are closed by the user: from a plain terminal, or by telling any Claude Code session, which relays
+  // their words through the MCP answer tool (Claude Code shows that call, so the user can gate it).
+  // From a shell inside Claude Code only the producer may close one.
   const tab = envTab() || (process.env.CLAUDECODE ? me() : "");
-  if (tab && tab !== "producer") die("only the user or the producer answers asks");
+  if (tab && tab !== "producer" && !MCP) die("only the user or the producer answers asks");
+  const by = MCP && tab !== "producer" ? `user via ${tab}` : tab || "user";
   const [id, ...rest] = args;
   const answer = rest.join(" ").trim();
   if (!id || !answer) die('usage: ops answer <id> "<answer>"');
-  const r = db().query("UPDATE asks SET status = 'closed', answer = ?, updated_at = ? WHERE id = ? AND status = 'open'").run(answer, now(), Number(id));
+  const r = db().query("UPDATE asks SET status = 'closed', answer = ?, answered_by = ?, updated_at = ? WHERE id = ? AND status = 'open'").run(answer, by, now(), Number(id));
   if (!r.changes) die(`no open ask #${id}`);
   console.log(`ask #${id} closed`);
 }
@@ -514,9 +538,16 @@ function which(cmd: string): boolean {
   return r.status === 0;
 }
 
+// Terminals where opening an OS window or tab is the right move; any other TERM_PROGRAM is treated as a host app.
+const PLAIN_TERMINALS = new Set(["apple_terminal", "iterm.app", "wezterm", "vscode", "hyper", "ghostty", "alacritty", "kitty", "tmux", "warpterminal", "rio", "tabby"]);
+
 function cmdOpen(args: string[]) {
   const dry = args.includes("--dry-run");
   if (dry) args.splice(args.indexOf("--dry-run"), 1);
+  const ownWindow = args.includes("--window");
+  if (ownWindow) args.splice(args.indexOf("--window"), 1);
+  const lineOnly = args.includes("--print");
+  if (lineOnly) args.splice(args.indexOf("--print"), 1);
   const project = flag(args, "--project");
   const inDir = flag(args, "--in");
   const run = flag(args, "--cmd") ?? "claude";
@@ -528,7 +559,7 @@ function cmdOpen(args: string[]) {
   mkdirSync(launch, { recursive: true });
   const promptFile = join(launch, `${name}.prompt.txt`);
   writeFileSync(promptFile, prompt);
-  let script: string, argv: string[], how: string;
+  let script: string, argv: string[], how: string, run1: string;
   if (platform() === "win32") {
     script = join(launch, `${name}.ps1`);
     const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
@@ -537,18 +568,28 @@ function cmdOpen(args: string[]) {
     const ps = ["powershell", "-NoExit", "-ExecutionPolicy", "Bypass", "-File", script];
     if (which("wt")) { argv = ["wt", "-w", "0", "new-tab", "--title", name, ...ps]; how = "Windows Terminal tab"; }
     else { argv = ["cmd", "/c", "start", name, ...ps]; how = "new console window"; }
+    run1 = `powershell -NoExit -ExecutionPolicy Bypass -File '${script}'`;
   } else {
     script = join(launch, `${name}.sh`);
     const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
     writeFileSync(script, `#!/bin/sh\nexport OPS_TAB=${q(name)}\nprintf '\\033]0;%s\\007' ${q(name)}\ncd ${q(dir)} || exit 1\n` +
       (prompt ? `exec ${run} "$(cat ${q(promptFile)})"\n` : `exec ${run}\n`), { mode: 0o755 });
-    if (platform() === "darwin") {
+    run1 = `sh ${q(script)}`;
+    if (process.env.TMUX) { argv = ["tmux", "new-window", "-n", name, script]; how = "tmux window"; }
+    else if (platform() === "darwin") {
       const term = existsSync("/Applications/iTerm.app") ? "iTerm" : "Terminal";
       argv = ["open", "-a", term, script]; how = `${term} window`;
-    } else if (process.env.TMUX) { argv = ["tmux", "new-window", "-n", name, script]; how = "tmux window"; }
-    else if (which("x-terminal-emulator")) { argv = ["x-terminal-emulator", "-e", script]; how = "terminal window"; }
+    } else if (which("x-terminal-emulator")) { argv = ["x-terminal-emulator", "-e", script]; how = "terminal window"; }
     else if (which("gnome-terminal")) { argv = ["gnome-terminal", "--title", name, "--", script]; how = "terminal window"; }
     else { console.log(`open: no terminal found; run this in a new terminal: ${script}`); return; }
+  }
+  // Inside an app we don't drive (a terminal manager or agent app announces itself in TERM_PROGRAM),
+  // a tab in that app beats a stray OS window. The app may give Claude its own tool for opening tabs.
+  const hostApp = !process.env.TMUX && process.env.TERM_PROGRAM && !PLAIN_TERMINALS.has(process.env.TERM_PROGRAM.toLowerCase()) ? process.env.TERM_PROGRAM : "";
+  if (lineOnly || (hostApp && !ownWindow)) {
+    if (!lineOnly) console.log(`open: this session runs inside ${hostApp}. If you have a tool from it that opens a terminal tab, open one titled "${name}" in ${dir} and run this line in it; otherwise call open again with window: true.`);
+    console.log(run1);
+    return;
   }
   if (dry) { console.log(`open: would run ${argv.join(" ")}`); console.log(`script ${script}:\n${readFileSync(script, "utf8").trim()}`); return; }
   const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: "ignore" });
@@ -564,7 +605,7 @@ function exportRows(): string {
   for (const r of d.query("SELECT * FROM tabs").all() as any[]) lines.push(JSON.stringify({ t: "tabs", ...r }));
   for (const r of d.query("SELECT * FROM memory").all() as any[]) lines.push(JSON.stringify({ t: "memory", ...r }));
   for (const r of d.query("SELECT uid, to_tab, from_tab, kind, ref, body, created_at FROM messages").all() as any[]) lines.push(JSON.stringify({ t: "messages", ...r }));
-  for (const r of d.query("SELECT uid, from_tab, question, status, answer, created_at, updated_at FROM asks").all() as any[]) lines.push(JSON.stringify({ t: "asks", ...r }));
+  for (const r of d.query("SELECT uid, from_tab, question, status, answer, answered_by, created_at, updated_at FROM asks").all() as any[]) lines.push(JSON.stringify({ t: "asks", ...r }));
   for (const r of d.query("SELECT uid, kind, ref, at, from_tab FROM events").all() as any[]) lines.push(JSON.stringify({ t: "events", ...r }));
   return lines.join("\n") + "\n";
 }
@@ -591,8 +632,8 @@ function importRows(text: string): number {
         n += d.query("INSERT OR IGNORE INTO messages(uid, to_tab, from_tab, kind, ref, body, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)").run(r.uid, r.to_tab, r.from_tab, r.kind, r.ref, r.body, r.created_at).changes;
       } else if (r.t === "asks") {
         const cur = d.query("SELECT updated_at, status FROM asks WHERE uid = ?").get(r.uid) as any;
-        if (!cur) n += d.query("INSERT INTO asks(uid, from_tab, question, status, answer, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)").run(r.uid, r.from_tab, r.question, r.status, r.answer, r.created_at, r.updated_at).changes;
-        else if (r.status === "closed" && cur.status === "open") n += d.query("UPDATE asks SET status = 'closed', answer = ?, updated_at = ? WHERE uid = ?").run(r.answer, r.updated_at, r.uid).changes;
+        if (!cur) n += d.query("INSERT INTO asks(uid, from_tab, question, status, answer, answered_by, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)").run(r.uid, r.from_tab, r.question, r.status, r.answer, r.answered_by ?? null, r.created_at, r.updated_at).changes;
+        else if (r.status === "closed" && cur.status === "open") n += d.query("UPDATE asks SET status = 'closed', answer = ?, answered_by = ?, updated_at = ? WHERE uid = ?").run(r.answer, r.answered_by ?? null, r.updated_at, r.uid).changes;
       } else if (r.t === "events") {
         n += d.query("INSERT OR IGNORE INTO events(uid, kind, ref, at, from_tab) VALUES(?, ?, ?, ?, ?)").run(r.uid, r.kind, r.ref, r.at, r.from_tab).changes;
       }
@@ -611,7 +652,7 @@ function cmdJoin(args: string[]) {
   return cmdSync([]);
 }
 
-// ---------- peers: machines talk to each other over HTTP, like Prism remotes ----------
+// ---------- peers: machines talk to each other over HTTP ----------
 
 const PEER_PORT = 5299;
 
@@ -742,9 +783,10 @@ You have a session name (see whoami); other sessions send to it. Use these tools
 - At the start of work, call context. When you start or switch a task, call state_set.
 - To hand work to another session, call send with a pointer (a file path, branch or commit) and one line, not a log.
 - When you are waiting on another session or the user, call watch instead of polling.
-- Questions and approvals for the user go through ask, never through send.
+- Questions and approvals for the user go through ask, never through send. The user answers in whichever session they are typing in.
+- Open asks from any session are added to your context when the user types. Mention them. When the user answers one in their own words ("yes to #4", "merge it"), call answer with what they said. Never answer an ask on your own judgment.
 - Shared facts across sessions: mem_get / mem_set. Landings and gate results: event.
-- To start another session in a new terminal tab, call open.`;
+- To start another session: if the app you run in gives you a tool that opens terminal tabs or shells, call open with print: true and run the line it returns in a new tab from that tool. Otherwise call open.`;
 
 const S = (props: Record<string, any> = {}, required: string[] = []) => ({ type: "object", properties: props, required });
 const str = (description: string) => ({ type: "string", description });
@@ -765,13 +807,13 @@ const TOOLS: { name: string; description: string; inputSchema: any; argv: (a: an
     argv: (a) => ["__watch", String(Math.min(Number(a.timeout_s ?? 300), 1800)), a.events ? "1" : ""] },
   { name: "ask", description: "Ask the user a question or for an approval. They answer with ops answer.", inputSchema: S({ question: str("the question") }, ["question"]), argv: (a) => ["ask", a.question] },
   { name: "asks", description: "Open asks (all: closed ones too).", inputSchema: S({ all: bool("include closed") }), argv: (a) => ["asks", ...(a.all ? ["--all"] : [])] },
-  { name: "answer", description: "Close an ask. Only the producer session may.", inputSchema: S({ id: num("ask id"), answer: str("answer") }, ["id", "answer"]), argv: (a) => ["answer", String(a.id), a.answer] },
+  { name: "answer", description: "Close an ask with the user's answer. Call it only when the user gave that answer in this conversation; pass their words. Never decide an ask yourself.", inputSchema: S({ id: num("ask id"), answer: str("the user's answer, in their words") }, ["id", "answer"]), argv: (a) => ["answer", String(a.id), a.answer] },
   { name: "mem_get", description: "Shared memory: one key, or all keys.", inputSchema: S({ key: str("key") }), argv: (a) => ["mem", "get", ...(a.key ? [a.key] : [])] },
   { name: "mem_set", description: "Set a shared memory key.", inputSchema: S({ key: str("key"), value: str("value") }, ["key", "value"]), argv: (a) => ["mem", "set", a.key, a.value] },
   { name: "event", description: "Record an event (landed, deployed, gate passed...).", inputSchema: S({ kind: str("kind"), ref: str("what it refers to") }, ["kind"]), argv: (a) => ["event", a.kind, ...(a.ref ? [a.ref] : [])] },
   { name: "events", description: "Recent events.", inputSchema: S({ since: num("after this id") }), argv: (a) => ["events", ...(a.since ? ["--since", String(a.since)] : [])] },
-  { name: "open", description: "Start another Claude Code session in a new terminal tab or window, with a name and an optional first prompt.", inputSchema: S({ name: str("session name"), project: str("project slug"), dir: str("folder"), prompt: str("first prompt") }, ["name"]),
-    argv: (a) => ["open", a.name, ...(a.project ? ["--project", a.project] : []), ...(a.dir ? ["--in", a.dir] : []), ...(a.prompt ? [a.prompt] : [])] },
+  { name: "open", description: "Start another Claude Code session with a name and an optional first prompt: a tmux window, Windows Terminal tab or terminal window. Inside an app that has its own tab tool, or with print, it returns the command line to run in a tab you open with that tool.", inputSchema: S({ name: str("session name"), project: str("project slug"), dir: str("folder"), prompt: str("first prompt"), print: bool("only return the command line, to run in a tab you open yourself"), window: bool("open an OS terminal window even inside a host app") }, ["name"]),
+    argv: (a) => ["open", a.name, ...(a.window ? ["--window"] : []), ...(a.print ? ["--print"] : []), ...(a.project ? ["--project", a.project] : []), ...(a.dir ? ["--in", a.dir] : []), ...(a.prompt ? [a.prompt] : [])] },
   { name: "up", description: "Start this project's services from ops.json.", inputSchema: S({ project: str("slug; default: this folder") }), argv: (a) => ["up", ...(a.project ? [a.project] : [])] },
   { name: "ps", description: "Status of this project's services.", inputSchema: S({ project: str("slug") }), argv: (a) => ["ps", ...(a.project ? [a.project] : [])] },
   { name: "down", description: "Stop services ops started.", inputSchema: S({ project: str("slug") }), argv: (a) => ["down", ...(a.project ? [a.project] : [])] },
@@ -871,13 +913,37 @@ function mcpInstall(args: string[]) {
     return;
   }
   console.log(`mcp: ops registered for every Claude Code session (${scope} scope); new sessions get the ops tools`);
+  installPromptHook(scope);
+}
+
+// Adds (or refreshes) the UserPromptSubmit hook that shows open asks, leaving every other setting alone.
+function installPromptHook(scope: string) {
+  const file = scope === "user" ? join(homedir(), ".claude", "settings.json") : join(process.cwd(), ".claude", "settings.json");
+  const command = [...selfCommand(), "hook", "prompt"].map((c) => `"${c.replace(/\\/g, "/")}"`).join(" ");
+  let cfg: any = {};
+  if (existsSync(file)) {
+    try { cfg = JSON.parse(readFileSync(file, "utf8")); } catch {
+      console.log(`hook: ${file} is not valid JSON; left it alone. Add a UserPromptSubmit hook running: ${command}`);
+      return;
+    }
+  }
+  cfg.hooks ??= {};
+  const isOps = (h: any) => typeof h?.command === "string" && / hook prompt$/.test(h.command) && /ops/.test(h.command);
+  const groups = (cfg.hooks.UserPromptSubmit ?? [])
+    .map((g: any) => ({ ...g, hooks: (g.hooks ?? []).filter((h: any) => !isOps(h)) }))
+    .filter((g: any) => g.hooks.length);
+  groups.push({ hooks: [{ type: "command", command, timeout: 10 }] });
+  cfg.hooks.UserPromptSubmit = groups;
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
+  console.log(`hook: open asks now reach whichever session you type in (${scope} settings)`);
 }
 
 const HELP = `ops ${VERSION}: coordination for Claude Code sessions. Usually Claude runs these through the MCP tools (ops mcp install).
   sessions   ops state set "<task>" [--blocked-on X]   ops state get [name|--all]   ops context
              ops send <session> <handoff|request|verdict|note> <ref|-> [body]   ops inbox [--peek]
-             ops watch [--timeout S] [--events]        ops open <name> [--project slug|--in dir] ["prompt"]
-  user       ops ask "<question>"   ops asks [--all]   ops answer <id> "<answer>"
+             ops watch [--timeout S] [--events]        ops open <name> [--project slug|--in dir] [--print|--window] ["prompt"]
+  user       ops ask "<question>"   ops asks [--all]   ops answer <id> "<answer>"   (or just answer in any Claude Code session)
   shared     ops mem get [key]      ops mem set <key> <value>   ops event <kind> [ref]   ops events [--since ID]
   projects   ops init <slug>   ops start <slug>   ops up|ps|down [slug] [--only name]   ops model <name> <prompt-file>
   machines   ops machine init [--name N] [--role R]   ops serve [--port 5299]   ops peer add|rm|list|secret
@@ -911,6 +977,7 @@ async function dispatch(cmd: string | undefined, rest: string[]) {
     case "peer": return cmdPeer(rest);
     case "serve": return cmdServe(rest);
     case "mcp": return cmdMcp(rest);
+    case "hook": return cmdHook(rest);
     case "version": case "--version": return console.log(VERSION);
     case undefined: case "help": case "-h": case "--help": return console.log(HELP);
     default: die(`unknown command ${cmd}; try ops help`);

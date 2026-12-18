@@ -42,17 +42,17 @@ const TOOLS: [string, string][] = [
   ["state_set / state_get", "say what this session is doing; see what the others are doing"],
   ["send / inbox", "a pointer plus one line to another session; read what came in"],
   ["watch", "wait until a message, an answer or an event arrives, instead of polling"],
-  ["ask / asks / answer", "questions and approvals for you; only you (or a session named producer) answer"],
+  ["ask / asks / answer", "questions and approvals for you; you answer by replying in whichever session you are typing in"],
   ["mem_get / mem_set", "shared facts every session reads"],
   ["event / events", "landings, deploys, gate results"],
-  ["open", "start another Claude Code session in a new terminal tab, with a name and a first prompt"],
+  ["open", "start another Claude Code session, named, with a first prompt: a tab in the app you work in, a tmux window, or a terminal tab"],
   ["up / ps / down", "start, check and stop the project's services listed in ops.json"],
   ["model", "run a local model on a prompt file; returns the output path"],
   ["sync", "sync with the other machines now"],
 ];
 const GROUPS: { title: string; cmds: Cmd[] }[] = [
   { title: "Setup", cmds: [
-    { usage: "ops mcp install [--scope user|project]", what: "Registers ops as an MCP server with Claude Code (runs claude mcp add). The installers do this for you when claude is on the PATH.", example: "ops mcp install" },
+    { usage: "ops mcp install [--scope user|project]", what: "Registers ops as an MCP server with Claude Code (claude mcp add) and adds the prompt hook to your Claude Code settings, leaving the rest alone. The installers do this for you when claude is on the PATH.", example: "ops mcp install" },
     { usage: "ops machine init [--name N] [--role pc|mac|laptop]", what: "Records this machine's name, OS, role and projects folder in ~/.ops/machine.json. Rerunning keeps the file.", example: "ops machine init --role laptop" },
     { usage: "ops init <slug> / ops start <slug>", what: "Creates a project with defaults: folder, git repo, .gitignore, ops.json, a CLAUDE.md that tells Claude how to coordinate, and a SessionStart hook that runs ops context. Never overwrites a file. start runs init the first time, then shows the handoff, open asks and task.", example: "ops start tram-game" },
   ]},
@@ -61,12 +61,13 @@ const GROUPS: { title: string; cmds: Cmd[] }[] = [
     { usage: "ops send <session> <handoff|request|verdict|note> <ref | -> [body]", what: "A short message to another session. ref is a pointer: a file, a commit, a URL. Pointers, not logs.", example: 'ops send reviewer request shots/tram.png "gate passed"' },
     { usage: "ops inbox [--since ID] [--peek]", what: "Unread messages; marks them read unless --peek." },
     { usage: "ops watch [--timeout S] [--events]", what: "Blocks until a message, an answer to one of my asks, or (with --events) an event arrives. Exits 2 on timeout." },
-    { usage: 'ops open <name> [--project slug | --in dir] ["first prompt"]', what: "Opens a new terminal running claude as session <name>: a Windows Terminal tab, a Terminal or iTerm window, a tmux window, or your Linux terminal. --dry-run shows what it would run.", example: 'ops open reviewer "review the tram fix"' },
+    { usage: 'ops open <name> [--project slug | --in dir] [--print | --window] ["first prompt"]', what: "Starts claude as session <name>. Inside tmux: a new tmux window. Inside an app that announces itself and isn't a plain terminal: prints the line for Claude to run in a tab it opens with that app's own tool (--print always does this; --window opens an OS terminal anyway). Otherwise a Windows Terminal tab, a Terminal or iTerm window, or your Linux terminal. --dry-run shows what it would run.", example: 'ops open reviewer "review the tram fix"' },
     { usage: "ops context", what: "Everything a session needs, in at most 150 lines. The SessionStart hook and the context tool run it." },
   ]},
-  { title: "You", cmds: [
-    { usage: "ops asks [--all]  /  ops answer <id> \"<answer>\"", what: "The questions sessions have filed for you, and how you answer them. This is the one command you type.", example: "ops answer 1 yes" },
+  { title: "Asks", cmds: [
+    { usage: "ops asks [--all]  /  ops answer <id> \"<answer>\"", what: "Open questions, and closing one from a plain shell. Usually you just answer in a Claude Code session instead.", example: "ops answer 1 yes" },
     { usage: 'ops ask "<question>"', what: "File a question (sessions do this through the ask tool)." },
+    { usage: "ops hook prompt", what: "The UserPromptSubmit hook ops mcp install adds: when you type in any session, asks opened since that session last saw them are added to its context." },
   ]},
   { title: "Shared", cmds: [
     { usage: "ops mem get [key]  /  ops mem set <key> <value>", what: "Shared facts every session reads. The value can come from stdin.", example: "ops mem set router.port 5170" },
@@ -83,7 +84,7 @@ const GROUPS: { title: string; cmds: Cmd[] }[] = [
   ]},
 ];
 
-// A real run of two sessions through the MCP server, in a scratch store. Names are examples.
+// A real run of two sessions through the MCP server and the prompt hook, in a scratch store. The lines between you and Claude are the script; every tool call and its output is real.
 const DEMO = `[session 1] whoami()
   you are tram-game (cwd ~/projects/tram-game)
   other session: tram-game-2 in ~/projects/tram-game
@@ -104,23 +105,42 @@ const DEMO = `[session 1] whoami()
   message #2 reviewer verdict: PASS
 [session 1] ask(question: "merge the tram fix to main?")
   ask #1 open
-[you, in any terminal] $ ops asks
-  #1 [open] tram-game: merge the tram fix to main?
-[you] $ ops answer 1 yes
+[you, typing in the reviewer session] anything waiting on me?
+[ops adds to reviewer's context]
+  ops: open asks for the user. Tell them about these. If the user answers one, call the ops answer tool with their words.
+  #1 from tram-game: merge the tram fix to main?
+[reviewer, to you] tram-game asks: merge the tram fix to main?
+[you] yes, merge it
+[reviewer] answer(id: 1, answer: "yes, merge it")
   ask #1 closed
 [session 1] watch(timeout_s: 60)
-  answer #1 merge the tram fix to main? => yes
+  answer #1 merge the tram fix to main? => yes, merge it
 [session 1] event(kind: "landed", ref: "tram-fix")
   event #1 landed`;
 
 const llms = `# ops
 
-> ops lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools, so it works wherever Claude Code runs: any terminal, tmux, an IDE, or a terminal manager. You do not type ops commands, except to answer questions. Version ${version}.
+> ops lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for the user, shared memory, and starting new sessions. Claude uses it through MCP tools, so it works wherever Claude Code runs: terminal managers, agent apps, tmux, an IDE, or plain terminal windows. ops needs no integration with any of them. The user never types ops commands; they talk to Claude. Version ${version}.
+
+## If a user asked you to set up ops
+1. Run the install line for this OS (below). It installs ops, registers the ops MCP server for every Claude Code session, and adds a prompt hook that shows open asks to whichever session the user types in.
+2. If claude was not on the PATH, run: ops mcp install
+3. Tell the user to start new Claude Code sessions (or restart open ones) to get the ops tools. Nothing else to configure.
+4. For several machines, see "Several machines": ops serve, ops peer add, and one shared ops peer secret.
+
+## Where it runs
+- Any app that runs Claude Code with the user's settings: every Claude Code session there is an ops session, with no integration.
+- Starting a session: if the app gives Claude its own tool for opening terminal tabs, Claude calls open with print: true and runs the returned line in a tab from that tool. ops also notices when it runs inside an app it doesn't drive (from TERM_PROGRAM) and says so.
+- tmux: open makes a new tmux window.
+- Plain terminals and IDEs: open makes a Windows Terminal tab, a Terminal or iTerm window, or a Linux terminal window.
 
 ## Install (no clone needed)
 - macOS / Linux: ${SH}
 - Windows (PowerShell): ${PS}
-The installer checks the SHA-256 against https://ops.vlerp.dev/SHA256SUMS, installs ops to ~/.local/bin, and runs ops mcp install when claude is on the PATH, so every new Claude Code session gets the ops tools. Set OPS_NO_MCP=1 to skip that.
+The installer checks the SHA-256 against https://ops.vlerp.dev/SHA256SUMS, installs ops to ~/.local/bin, and runs ops mcp install when claude is on the PATH, so every new Claude Code session gets the ops tools and the asks hook. Set OPS_NO_MCP=1 to skip that.
+
+## Questions for the user
+A session calls ask. When the user next types in any session, the prompt hook adds the open ask to that session's context; Claude mentions it, and when the user answers in their own words, Claude calls answer with them. The asking session's watch wakes with the answer. A session never answers an ask on its own judgment.
 Binaries: https://ops.vlerp.dev/dl/<file>, where <file> is one of: ${Object.keys(manifest).join(", ")}.
 
 ## How sessions are named
@@ -149,7 +169,7 @@ ${GROUPS.map((g) => `### ${g.title}\n` + g.cmds.map((c) => `- ${c.usage}\n  ${c.
 ## Rules
 - A session writes only its own state and its own messages.
 - Messages carry pointers, not logs or diffs.
-- Anything that needs you goes to ask; approvals never travel as messages.
+- Anything that needs the user goes to ask; approvals never travel as messages, and only the user's own words close an ask.
 `;
 writeFileSync(join(pub, "llms.txt"), llms);
 
@@ -205,28 +225,39 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <main>
 <h1>ops<span>.</span></h1>
 <p class="lede">Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and new sessions on demand.</p>
-<nav><a href="#install">Install</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a></nav>
+<nav><a href="#install">Get started</a><a href="#where">Where it runs</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a></nav>
 
-<h2 id="install">Install</h2>
+<h2 id="install">Get started</h2>
+<p>Install Claude Code, then tell Claude:</p>
+<pre>Set up ops from ops.vlerp.dev</pre>
+<p>Claude reads the setup steps from this site and installs it. Then start new sessions and talk to Claude as usual. You don't learn any ops commands. Or run the installer yourself:</p>
 <div class="label">macOS and Linux</div>
 <pre>${esc(SH)}</pre>
 <div class="label">Windows (PowerShell)</div>
 <pre>${esc(PS)}</pre>
-<p class="label">The installer checks the binary's SHA-256 against the table below, puts <code>ops</code> in <code>~/.local/bin</code>, and runs <code>ops mcp install</code> when <code>claude</code> is on your PATH. That's all the setup. Every Claude Code session you start from then on has the ops tools.</p>
+<p class="label">The installer checks the binary's SHA-256 against the table below, puts <code>ops</code> in <code>~/.local/bin</code>, and runs <code>ops mcp install</code> when <code>claude</code> is on your PATH. That registers the tools for every Claude Code session and adds one prompt hook so questions reach you. Sessions already open need a restart.</p>
+
+<h2 id="where">Where it runs</h2>
+<p>Anywhere Claude Code runs. ops isn't a terminal app, and you don't need one.</p>
+<table>
+<tr><td>Terminal managers and agent apps</td><td>Every Claude Code session they run is an ops session, with no setup in the app. If the app gives Claude a tool for opening tabs, new sessions open as tabs there.</td></tr>
+<tr><td>tmux</td><td>New sessions open as tmux windows.</td></tr>
+<tr><td>Any terminal or IDE</td><td>New sessions open as a Windows Terminal tab, a Terminal or iTerm window, or your Linux terminal.</td></tr>
+</table>
 
 <h2 id="how">How it works</h2>
 <p class="note">You don't type ops commands. Claude does, through MCP tools. ops doesn't care where Claude Code runs: plain terminal windows, tmux, an IDE, or a terminal manager. If a Claude Code session is running, it's part of ops.</p>
 <ul>
 <li>Each session gets a name from its project folder: <code>tram-game</code>, then <code>tram-game-2</code> for the next one there. A session can rename itself (<code>reviewer</code>), and others send to that name.</li>
 <li>The tool instructions tell Claude when to use them: report its task when starting, send pointers instead of logs, <code>watch</code> instead of polling, and send anything that needs you to <code>ask</code>.</li>
-<li>You answer from any terminal with <code>ops asks</code> and <code>ops answer</code>. The session waiting on that answer wakes up.</li>
-<li>Need another session? Claude calls <code>open</code>: a new terminal tab running <code>claude</code>, already named, with its first prompt.</li>
+<li>When a session needs you, it files an ask. The next time you type in any session, Claude there tells you about it. Answer in plain words and the waiting session wakes with your answer.</li>
+<li>Want another session? Ask Claude for one ("start a reviewer for this branch"). It opens one already named, with its first prompt.</li>
 </ul>
 
 <h2 id="practice">In practice</h2>
-<p>Two Claude Code sessions in the same project, as Claude sees them, plus you answering one question. This is a real run against a scratch store; the names are examples.</p>
+<p>Two Claude Code sessions in the same project, as Claude sees them. You answer the merge question by replying in the reviewer session. Every tool call and its output is from a real run against a scratch store; the lines between you and Claude show what you'd type and see. The names are examples.</p>
 <pre class="session">${demoHtml}</pre>
-<p>No logs pasted between sessions. The first session pointed at a screenshot and waited without polling. The reviewer answered in one word. The merge question went to you, and your answer woke the waiting session.</p>
+<p>No logs pasted between sessions. The first session pointed at a screenshot and waited without polling. The reviewer answered in one word. The merge question reached you in the session you happened to be typing in, and your plain-words answer woke the waiting session.</p>
 
 <h2 id="tools">MCP tools</h2>
 <table>
@@ -245,7 +276,7 @@ ops peer secret               # print on one machine, set on the others: ops pee
 </ul>
 
 <h2 id="cli">CLI</h2>
-<p class="label">The same operations as the tools, for scripts and for answering asks.</p>
+<p class="label">You won't need these. They're the same operations as the tools, for scripts and debugging.</p>
 ${cmdHtml}
 
 <h3>Environment</h3>
@@ -260,7 +291,7 @@ ${cmdHtml}
 <ul>
 <li>A session writes only its own state and its own messages.</li>
 <li>Messages carry pointers, not logs or diffs.</li>
-<li>Anything that needs you goes to <code>ask</code>; approvals never travel as messages.</li>
+<li>Anything that needs you goes to <code>ask</code>. Approvals never travel as messages, and only your own words close an ask.</li>
 </ul>
 
 <h2 id="downloads">Downloads &middot; v${version}</h2>

@@ -1,6 +1,6 @@
 # ops
 
-Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools (`ops mcp`), so it works wherever Claude Code runs: any terminal, tmux, an IDE or a terminal manager. You only type `ops asks` / `ops answer`.
+Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools (`ops mcp`), so it works wherever Claude Code runs: any terminal, tmux, an IDE or a terminal manager. You don't type ops commands: when a session needs you, Claude tells you in whichever session you're typing in, and you answer in plain words. To set it up, tell Claude: "Set up ops from ops.vlerp.dev".
 
 Install, the full command reference and a worked example: https://ops.vlerp.dev (for agents: https://ops.vlerp.dev/llms.txt).
 
