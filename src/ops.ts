@@ -1253,8 +1253,23 @@ function platformFile(): string {
 }
 const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
+// A source install (OPS_SOURCE=1 at install time, or any checkout): fast-forward it and refresh dependencies.
+function updateSource(args: string[]) {
+  const git = (...a: string[]) => spawnSync("git", ["-C", OPS_DIR, ...a], { encoding: "utf8" });
+  if (git("rev-parse", "--is-inside-work-tree").status !== 0) return console.log(`update: ${OPS_DIR} is not a git checkout; update it yourself`);
+  if (git("fetch", "-q").status !== 0) die("update: git fetch failed");
+  const behind = Number(git("rev-list", "--count", "HEAD..@{u}").stdout.trim() || 0);
+  if (!behind) return console.log(`update: up to date (ops ${VERSION}, source checkout ${OPS_DIR})`);
+  if (args.includes("--check")) return console.log(`update: ${behind} new commit(s) upstream; ops update pulls them into ${OPS_DIR}`);
+  const pull = git("pull", "-q", "--ff-only");
+  if (pull.status !== 0) die(`update: git pull --ff-only failed in ${OPS_DIR} (local changes or diverged history): ${one(pull.stderr)}`);
+  spawnSync(process.execPath, ["install", "--frozen-lockfile"], { cwd: OPS_DIR, stdio: "ignore" });
+  const v = spawnSync(process.execPath, [join(OPS_DIR, "src", "ops.ts"), "version"], { encoding: "utf8" }).stdout.trim();
+  console.log(`update: pulled ${behind} commit(s); ops ${v || "?"} (restart Claude Code sessions to load it)`);
+}
+
 async function cmdUpdate(args: string[]) {
-  if (FROM_SOURCE) return console.log(`update: running from a source checkout (${OPS_DIR}); git pull there instead`);
+  if (FROM_SOURCE) return updateSource(args);
   const file = platformFile();
   const exe = process.execPath;
   let sums: string;

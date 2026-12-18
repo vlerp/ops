@@ -32,6 +32,8 @@ writeFileSync(join(pub, "dl", "manifest.json"), JSON.stringify(manifest, null, 2
 
 const SH = "curl -fsSL https://ops.vlerp.dev/install.sh | sh";
 const PS = "irm https://ops.vlerp.dev/install.ps1 | iex";
+const SH_SRC = "curl -fsSL https://ops.vlerp.dev/install.sh | OPS_SOURCE=1 sh";
+const PS_SRC = "$env:OPS_SOURCE=1; irm https://ops.vlerp.dev/install.ps1 | iex";
 const mb = (n: number) => (n / 1048576).toFixed(1) + " MiB";
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -157,6 +159,11 @@ const llms = `# ops
 - Windows (PowerShell): ${PS}
 The installer checks the SHA-256 against https://ops.vlerp.dev/SHA256SUMS, installs ops to ~/.local/bin, and runs ops mcp install when claude is on the PATH, so every new Claude Code session gets the ops tools and the asks hook. Set OPS_NO_MCP=1 to skip that.
 
+### From source (to read or change how ops works)
+Needs git and Bun. The same installer with OPS_SOURCE=1 clones https://github.com/vlerp/ops into ~/.ops/src (OPS_SRC to change), runs bun install, and puts an ops launcher in ~/.local/bin that runs src/ops.ts with Bun. Edits there take effect in new sessions; ops update fast-forwards the checkout.
+- macOS / Linux: ${SH_SRC}
+- Windows (PowerShell): ${PS_SRC}
+
 ## Questions for the user
 A session calls ask, and the user gets a desktop notification. When the user next types in any session, the prompt hook adds the open ask to that session's context; Claude mentions it, and when the user answers in their own words, Claude calls answer with them. The asking session's watch wakes with the answer. A session never answers an ask on its own judgment.
 Binaries: https://ops.vlerp.dev/dl/<file>, where <file> is one of: ${Object.keys(manifest).join(", ")}.
@@ -263,6 +270,10 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <div class="label">Windows (PowerShell)</div>
 <pre>${esc(PS)}</pre>
 <p class="label">The installer checks the binary's SHA-256 against the table below, puts <code>ops</code> in <code>~/.local/bin</code>, and runs <code>ops mcp install</code> when <code>claude</code> is on your PATH. That registers the tools for every Claude Code session and adds two hooks so questions reach you and sessions pick up what arrives for them. Sessions already open need a restart.</p>
+<div class="label">From source, to read or change how ops works (needs git and Bun)</div>
+<pre>${esc(SH_SRC)}</pre>
+<pre>${esc(PS_SRC)}</pre>
+<p class="label">This clones <a href="https://github.com/vlerp/ops">github.com/vlerp/ops</a> into <code>~/.ops/src</code> and puts an <code>ops</code> launcher in <code>~/.local/bin</code> that runs it with Bun. Your edits take effect in new sessions, and <code>ops update</code> pulls new commits.</p>
 
 <h2 id="where">Where it runs</h2>
 <p>Anywhere Claude Code runs. ops isn't a terminal app, and you don't need one.</p>

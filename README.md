@@ -20,7 +20,12 @@ The MCP server also gives Claude a code index, so it reads line ranges instead o
 `ops update` fetches the published build and checks its SHA-256; `ops uninstall [--purge]` removes the MCP registration, hooks and autostart. `ops status` shows every session, open ask and peer at once.
 
 ## From source
-Needs [Bun](https://bun.sh).
+Needs git and [Bun](https://bun.sh). To install a checkout you can edit, run the installer with `OPS_SOURCE=1`:
+```
+curl -fsSL https://ops.vlerp.dev/install.sh | OPS_SOURCE=1 sh          # macOS / Linux
+$env:OPS_SOURCE=1; irm https://ops.vlerp.dev/install.ps1 | iex         # Windows
+```
+It clones this repo into `~/.ops/src` (`OPS_SRC` to change), runs `bun install`, puts an `ops` launcher in `~/.local/bin` and registers the MCP server. `ops update` fast-forwards the checkout. Working in a clone of your own:
 ```
 bun src/ops.ts help     # run
 bun test                # tests
