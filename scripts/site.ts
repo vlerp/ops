@@ -160,6 +160,7 @@ The installer checks the SHA-256 against https://ops.vlerp.dev/SHA256SUMS, insta
 ## Questions for the user
 A session calls ask, and the user gets a desktop notification. When the user next types in any session, the prompt hook adds the open ask to that session's context; Claude mentions it, and when the user answers in their own words, Claude calls answer with them. The asking session's watch wakes with the answer. A session never answers an ask on its own judgment.
 Binaries: https://ops.vlerp.dev/dl/<file>, where <file> is one of: ${Object.keys(manifest).join(", ")}.
+Source: https://github.com/vlerp/ops
 
 ## How sessions are named
 Each Claude Code session starts its own ops MCP server. It takes the project folder's name (tram-game), or tram-game-2 when another live session has it, or OPS_TAB when set. A session can rename itself. Other sessions send to that name.
@@ -251,7 +252,7 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <main>
 <h1>ops<span>.</span></h1>
 <p class="lede">Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and new sessions on demand. Plus a code index so Claude reads the lines it needs, not whole files.</p>
-<nav><a href="#install">Get started</a><a href="#where">Where it runs</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#code">Code</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a></nav>
+<nav><a href="#install">Get started</a><a href="#where">Where it runs</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#code">Code</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a><a href="https://github.com/vlerp/ops">GitHub</a></nav>
 
 <h2 id="install">Get started</h2>
 <p>Install Claude Code, then tell Claude:</p>
@@ -354,7 +355,7 @@ ${rows}
 </table>
 <p class="label">Fetch any file at <code>/dl/&lt;file&gt;</code>; the full list is in <code>/SHA256SUMS</code>. For agents: <code>/llms.txt</code>.</p>
 
-<footer>ops ${version}</footer>
+<footer>ops ${version} · <a href="https://github.com/vlerp/ops">github.com/vlerp/ops</a></footer>
 </main>
 </body>
 </html>
