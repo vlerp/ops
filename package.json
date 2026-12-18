@@ -1,0 +1,15 @@
+{
+  "name": "ops",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ops": "src/ops.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "build": "bun scripts/build.ts",
+    "site": "bun scripts/site.ts",
+    "deploy": "bun test && bun scripts/build.ts && bun scripts/site.ts && cd sites/ops-site && npx wrangler deploy"
+  }
+}
