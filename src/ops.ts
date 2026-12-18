@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 // ops: coordination for Claude Code sessions through one local store per machine.
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, openSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, openSync, appendFileSync, rmSync, renameSync, chmodSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { homedir, hostname, platform } from "node:os";
 import { join, dirname, resolve, basename } from "node:path";
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID, timingSafeEqual, createHmac, createHash, createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 
 const OPS_DIR = resolve(dirname(import.meta.path), "..");
 const DB_PATH = process.env.OPS_DB || join(homedir(), ".ops", "ops.db");
@@ -21,7 +21,7 @@ function saveMachine(m: any) {
   mkdirSync(dirname(MACHINE_FILE), { recursive: true });
   writeFileSync(MACHINE_FILE, JSON.stringify(m, null, 2) + "\n");
 }
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 const HOME_OPS = dirname(DB_PATH);
 const KINDS = ["handoff", "request", "verdict", "note"];
 
@@ -79,8 +79,31 @@ function db(): Database {
   add("events", "from_tab", "TEXT");
   add("asks", "answered_by", "TEXT");
   d.exec("CREATE TABLE IF NOT EXISTS hook_seen(session TEXT PRIMARY KEY, last_ask INTEGER NOT NULL)");
+  add("hook_seen", "checked_at", "TEXT");
+  // Names are per machine: a message can name the machine of the session it is for.
+  add("tabs", "machine", "TEXT");
+  add("messages", "to_machine", "TEXT");
+  add("sessions", "claude_session", "TEXT");
+  // Every change to a synced row takes the next number from seq, so peers pull only what changed since last time.
+  d.exec(`CREATE TABLE IF NOT EXISTS seq(n INTEGER NOT NULL);
+    INSERT INTO seq(n) SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM seq);
+    CREATE TABLE IF NOT EXISTS peer_cursor(url TEXT PRIMARY KEY, pulled INTEGER NOT NULL DEFAULT -1, pushed INTEGER NOT NULL DEFAULT -1);`);
+  for (const t of SYNCED) {
+    if (!cols(t).includes("chg")) { d.exec(`ALTER TABLE ${t} ADD COLUMN chg INTEGER`); d.exec(`UPDATE ${t} SET chg = 0`); }
+    d.exec(`CREATE TRIGGER IF NOT EXISTS ${t}_chg_i AFTER INSERT ON ${t}
+        BEGIN UPDATE seq SET n = n + 1; UPDATE ${t} SET chg = (SELECT n FROM seq) WHERE rowid = NEW.rowid; END;
+      CREATE TRIGGER IF NOT EXISTS ${t}_chg_u AFTER UPDATE ON ${t} WHEN NEW.chg IS OLD.chg
+        BEGIN UPDATE seq SET n = n + 1; UPDATE ${t} SET chg = (SELECT n FROM seq) WHERE rowid = NEW.rowid; END;`);
+  }
   return (_db = d);
 }
+const SYNCED = ["tabs", "memory", "messages", "asks", "events"];
+
+// This machine's name (machine init sets it), used to address sessions across machines: name@machine.
+const myMachine = () => String(machineInfo()?.name || hostname()).toLowerCase();
+
+// Messages for `tab` on this machine: addressed to it here, or to the name on no machine in particular.
+const FOR_ME = "to_tab = ?1 AND (to_machine IS NULL OR to_machine = ?2)";
 
 const now = () => new Date().toISOString();
 const one = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -111,9 +134,9 @@ function cmdState(args: string[]) {
     const task = args.join(" ").trim();
     if (!task) die('usage: ops state set "<task>" [--blocked-on X] [--area A]');
     db().query(
-      `INSERT INTO tabs(name, area, state, task, blocked_on, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-       ON CONFLICT(name) DO UPDATE SET area = COALESCE(?2, area), state = ?3, task = ?4, blocked_on = ?5, updated_at = ?6`,
-    ).run(name, area ?? null, blocked ? "blocked" : "working", task, blocked, now());
+      `INSERT INTO tabs(name, area, state, task, blocked_on, updated_at, machine) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+       ON CONFLICT(name) DO UPDATE SET area = COALESCE(?2, area), state = ?3, task = ?4, blocked_on = ?5, updated_at = ?6, machine = ?7`,
+    ).run(name, area ?? null, blocked ? "blocked" : "working", task, blocked, now(), myMachine());
     console.log(`state ${name}: ${task}${blocked ? ` (blocked on ${blocked})` : ""}`);
   } else if (sub === "get" || sub === undefined) {
     const target = args[0];
@@ -128,19 +151,31 @@ function cmdState(args: string[]) {
 }
 
 function fmtTab(r: any) {
-  return `${r.name}: ${r.task ?? "-"}${r.blocked_on ? ` [blocked on ${r.blocked_on}]` : ""} (${r.updated_at})`;
+  const where = r.machine && r.machine !== myMachine() ? `@${r.machine}` : "";
+  return `${r.name}${where}: ${r.task ?? "-"}${r.blocked_on ? ` [blocked on ${r.blocked_on}]` : ""} (${r.updated_at})`;
+}
+
+// "name@machine" names one machine's session. A bare name goes to the live session here if there is one,
+// else to the machine that last reported a session by that name, else to whichever machine has it.
+function resolveTo(to: string): { tab: string; machine: string | null } {
+  const at = to.lastIndexOf("@");
+  if (at > 0) return { tab: to.slice(0, at), machine: to.slice(at + 1).toLowerCase() };
+  if (liveSessions().some((s) => s.name === to)) return { tab: to, machine: myMachine() };
+  const t = db().query("SELECT machine FROM tabs WHERE name = ?").get(to) as any;
+  return { tab: to, machine: t?.machine ?? null };
 }
 
 function cmdSend(args: string[]) {
   const from = me();
-  const [to, kind, ref, ...rest] = args;
-  if (!to || !kind) die("usage: ops send <tab> <kind> <ref> [body]");
+  const [toArg, kind, ref, ...rest] = args;
+  if (!toArg || !kind) die("usage: ops send <session[@machine]> <kind> <ref> [body]");
   if (!KINDS.includes(kind)) die(`kind must be one of ${KINDS.join(", ")}`);
   const body = rest.join(" ").trim() || null;
+  const { tab: to, machine } = resolveTo(toArg);
   const r = db()
-    .query("INSERT INTO messages(to_tab, from_tab, kind, ref, body, created_at) VALUES(?, ?, ?, ?, ?, ?) RETURNING id")
-    .get(to, from, kind, ref && ref !== "-" ? ref : null, body, now()) as { id: number };
-  console.log(`sent #${r.id} to ${to}`);
+    .query("INSERT INTO messages(to_tab, to_machine, from_tab, kind, ref, body, created_at) VALUES(?, ?, ?, ?, ?, ?, ?) RETURNING id")
+    .get(to, machine, from, kind, ref && ref !== "-" ? ref : null, body, now()) as { id: number };
+  console.log(`sent #${r.id} to ${to}${machine && machine !== myMachine() ? `@${machine}` : ""}`);
 }
 
 function fmtMsg(m: any) {
@@ -152,8 +187,8 @@ function cmdInbox(args: string[]) {
   const since = flag(args, "--since");
   const peek = args.includes("--peek");
   const rows = (since !== undefined
-    ? db().query("SELECT * FROM messages WHERE to_tab = ? AND id > ? ORDER BY id").all(tab, Number(since))
-    : db().query("SELECT * FROM messages WHERE to_tab = ? AND read_at IS NULL ORDER BY id").all(tab)) as any[];
+    ? db().query(`SELECT * FROM messages WHERE ${FOR_ME} AND id > ?3 ORDER BY id`).all(tab, myMachine(), Number(since))
+    : db().query(`SELECT * FROM messages WHERE ${FOR_ME} AND read_at IS NULL ORDER BY id`).all(tab, myMachine())) as any[];
   for (const m of rows) console.log(fmtMsg(m));
   if (!rows.length) console.log("inbox empty");
   if (rows.length && !peek) {
@@ -171,6 +206,7 @@ async function cmdAsk(args: string[]) {
     .query("INSERT INTO asks(from_tab, question, created_at) VALUES(?, ?, ?) RETURNING id")
     .get(from, q, now()) as { id: number };
   console.log(`ask #${r.id} open`);
+  await askNote({ id: r.id, from_tab: from, question: q });
 }
 
 function cmdAsks(args: string[]) {
@@ -183,18 +219,85 @@ function cmdAsks(args: string[]) {
     console.log(`#${a.id} [${a.status}] ${a.from_tab}: ${one(a.question)}${a.answer ? ` => ${one(a.answer)}` : ""}${a.answered_by ? ` (${a.answered_by})` : ""}`);
 }
 
-// UserPromptSubmit hook: whenever the user types in any Claude Code session, asks opened since that
-// session last saw them are added to its context, so the user can answer right there.
+// Tell the user an ask is waiting even when they are not typing in any session: a desktop notification,
+// plus a POST to machine.json's notifyUrl if set ({"from","text"}). OPS_NOTIFY=0 or notify: "off" turns it off.
+async function notify(title: string, text: string) {
+  const m = machineInfo() ?? {};
+  if (process.env.OPS_NOTIFY === "0" || m.notify === "off") return;
+  try {
+    const os = platform();
+    let argv: string[] | null = null;
+    if (os === "win32") {
+      const q = (s: string) => `'${s.replace(/'/g, "''").slice(0, 250)}'`;
+      const ps = `Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $n = New-Object System.Windows.Forms.NotifyIcon; ` +
+        `$n.Icon = [System.Drawing.SystemIcons]::Information; $n.Visible = $true; $n.ShowBalloonTip(10000, ${q(title)}, ${q(text)}, 'Info'); Start-Sleep 11; $n.Dispose()`;
+      argv = ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps];
+    } else if (os === "darwin") {
+      const q = (s: string) => JSON.stringify(s.slice(0, 250));
+      argv = ["osascript", "-e", `display notification ${q(text)} with title ${q(title)}`];
+    } else if (which("notify-send")) argv = ["notify-send", title, text.slice(0, 250)];
+    if (argv) spawn(argv[0], argv.slice(1), { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  } catch {}
+  if (m.notifyUrl) {
+    try {
+      await fetch(m.notifyUrl, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ from: "ops", text: `${title}: ${text}` }), signal: AbortSignal.timeout(2000) });
+    } catch {}
+  }
+}
+
+const askNote = (a: any) => notify(`ops: ask #${a.id} from ${a.from_tab}`, `${one(a.question)} (answer in any Claude Code session)`);
+
+// Which ops session a hook runs for: the MCP server records Claude Code's session id; else the one live session in that folder.
+function sessionFor(input: any): string | undefined {
+  const live = liveSessions();
+  const byId = input.session_id && live.find((s) => s.claude_session === input.session_id);
+  if (byId) return byId.name;
+  const norm = (p: string) => resolve(p).replace(/\\/g, "/").toLowerCase();
+  const here = input.cwd ? live.filter((s) => s.cwd && norm(s.cwd) === norm(input.cwd)) : [];
+  if (here.length !== 1) return undefined;
+  if (input.session_id) db().query("UPDATE sessions SET claude_session = ? WHERE name = ?").run(input.session_id, here[0].name);
+  return here[0].name;
+}
+
+// What arrived for an ops session since its hook last looked: unread messages (now read) and answers to its asks.
+function arrivals(tab: string, hookKey: string): string[] {
+  const d = db();
+  const out: string[] = [];
+  const msgs = d.query(`SELECT * FROM messages WHERE ${FOR_ME} AND read_at IS NULL ORDER BY id`).all(tab, myMachine()) as any[];
+  if (msgs.length) d.query(`UPDATE messages SET read_at = ? WHERE id IN (${msgs.map(() => "?").join(",")})`).run(now(), ...msgs.map((m) => m.id));
+  msgs.forEach((m) => out.push(`message ${fmtMsg(m)}`));
+  const seen = (d.query("SELECT checked_at FROM hook_seen WHERE session = ?").get(hookKey) as any)?.checked_at;
+  const t = now();
+  if (seen) for (const a of d.query("SELECT * FROM asks WHERE from_tab = ? AND status = 'closed' AND updated_at > ? ORDER BY id").all(tab, seen) as any[])
+    out.push(`answer #${a.id} ${one(a.question)} => ${one(a.answer ?? "")}`);
+  d.query("INSERT INTO hook_seen(session, last_ask, checked_at) VALUES(?, 0, ?) ON CONFLICT(session) DO UPDATE SET checked_at = excluded.checked_at").run(hookKey, t);
+  return out;
+}
+
+// Claude Code hooks, installed by ops mcp install:
+// prompt (UserPromptSubmit): when the user types in any session, asks opened since that session last saw them,
+//   and whatever arrived for this session, join its context, so the user can answer right there.
+// stop (Stop): when a session ends its turn with messages or answers waiting, it keeps going instead of idling.
 async function cmdHook(args: string[]) {
-  if (args[0] !== "prompt") die("usage: ops hook prompt");
-  let session = "";
-  try { session = JSON.parse(await stdinText()).session_id ?? ""; } catch {}
+  const kind = args[0];
+  if (kind !== "prompt" && kind !== "stop") die("usage: ops hook prompt|stop");
+  let input: any = {};
+  try { input = JSON.parse(await stdinText()) ?? {}; } catch {}
+  const session = String(input.session_id ?? "");
+  const tab = sessionFor(input);
+  const got = tab ? arrivals(tab, `${session || tab}#${tab}`) : [];
+  if (kind === "stop") {
+    if (got.length) console.log(JSON.stringify({ decision: "block", reason: `ops: new for ${tab} while you worked:\n${got.join("\n")}` }));
+    return;
+  }
+  if (got.length) { console.log(`ops: new for this session (${tab}):`); got.forEach((l) => console.log(l)); }
   const d = db();
   const open = d.query("SELECT id, from_tab, question FROM asks WHERE status = 'open' ORDER BY id").all() as any[];
   if (!open.length) return;
   const last = session ? ((d.query("SELECT last_ask FROM hook_seen WHERE session = ?").get(session) as any)?.last_ask ?? 0) : 0;
   const fresh = open.filter((a) => a.id > last);
-  if (session) d.query("INSERT OR REPLACE INTO hook_seen(session, last_ask) VALUES(?, ?)").run(session, Math.max(last, ...open.map((a) => a.id)));
+  if (session) d.query("INSERT INTO hook_seen(session, last_ask) VALUES(?1, ?2) ON CONFLICT(session) DO UPDATE SET last_ask = ?2").run(session, Math.max(last, ...open.map((a) => a.id)));
   if (!fresh.length) return;
   const older = open.length - fresh.length;
   console.log(`ops: open asks for the user. Tell them about these. If the user answers one, call the ops answer tool with their words.`);
@@ -250,7 +353,7 @@ function cmdContext() {
     if (existsSync(f)) { out.push(`handoff: ${resolve(f)} (read it first)`); break; }
   const st = db().query("SELECT * FROM tabs WHERE name = ?").get(tab) as any;
   out.push(st ? `state: ${fmtTab(st)}` : "state: none (set it: ops state set \"<task>\")");
-  const msgs = db().query("SELECT * FROM messages WHERE to_tab = ? AND read_at IS NULL ORDER BY id").all(tab) as any[];
+  const msgs = db().query(`SELECT * FROM messages WHERE ${FOR_ME} AND read_at IS NULL ORDER BY id`).all(tab, myMachine()) as any[];
   out.push(`## inbox (${msgs.length} unread; ops inbox marks them read)`);
   msgs.slice(0, 60).forEach((m) => out.push(fmtMsg(m)));
   if (msgs.length > 60) out.push(`... ${msgs.length - 60} more`);
@@ -394,7 +497,7 @@ async function watchLines(tab: string, timeoutS: number, withEvents: boolean): P
     if (v !== ver) {
       ver = v;
       const out: string[] = [];
-      const msgs = d.query("SELECT * FROM messages WHERE to_tab = ? AND read_at IS NULL ORDER BY id").all(tab) as any[];
+      const msgs = d.query(`SELECT * FROM messages WHERE ${FOR_ME} AND read_at IS NULL ORDER BY id`).all(tab, myMachine()) as any[];
       for (const m of msgs) out.push(`message ${fmtMsg(m)}`);
       // Delivered is read, as with inbox.
       if (msgs.length) d.query(`UPDATE messages SET read_at = ? WHERE id IN (${msgs.map(() => "?").join(",")})`).run(now(), ...msgs.map((m) => m.id));
@@ -597,22 +700,29 @@ function cmdOpen(args: string[]) {
   console.log(`open: ${name} in a ${how} at ${dir}`);
 }
 
-// ---------- sync between machines: JSON-lines files in a shared folder ----------
+// ---------- sync between machines: rows as JSON lines, in a shared folder or over HTTP ----------
 
-function exportRows(): string {
+// Rows changed after `since` (every synced row carries the seq number of its last change); -1 is everything.
+function exportRows(since = -1): string {
   const d = db();
   const lines: string[] = [];
-  for (const r of d.query("SELECT * FROM tabs").all() as any[]) lines.push(JSON.stringify({ t: "tabs", ...r }));
-  for (const r of d.query("SELECT * FROM memory").all() as any[]) lines.push(JSON.stringify({ t: "memory", ...r }));
-  for (const r of d.query("SELECT uid, to_tab, from_tab, kind, ref, body, created_at FROM messages").all() as any[]) lines.push(JSON.stringify({ t: "messages", ...r }));
-  for (const r of d.query("SELECT uid, from_tab, question, status, answer, answered_by, created_at, updated_at FROM asks").all() as any[]) lines.push(JSON.stringify({ t: "asks", ...r }));
-  for (const r of d.query("SELECT uid, kind, ref, at, from_tab FROM events").all() as any[]) lines.push(JSON.stringify({ t: "events", ...r }));
-  return lines.join("\n") + "\n";
+  const q = (sql: string) => d.query(`${sql} WHERE chg > ?`).all(since) as any[];
+  for (const r of q("SELECT name, area, state, task, blocked_on, updated_at, machine FROM tabs")) lines.push(JSON.stringify({ t: "tabs", ...r }));
+  for (const r of q("SELECT key, value, tab, updated_at FROM memory")) lines.push(JSON.stringify({ t: "memory", ...r }));
+  for (const r of q("SELECT uid, to_tab, to_machine, from_tab, kind, ref, body, created_at, read_at FROM messages")) lines.push(JSON.stringify({ t: "messages", ...r }));
+  for (const r of q("SELECT uid, from_tab, question, status, answer, answered_by, created_at, updated_at FROM asks")) lines.push(JSON.stringify({ t: "asks", ...r }));
+  for (const r of q("SELECT uid, kind, ref, at, from_tab FROM events")) lines.push(JSON.stringify({ t: "events", ...r }));
+  return lines.length ? lines.join("\n") + "\n" : "";
 }
 
-function importRows(text: string): number {
+const seqNow = () => (db().query("SELECT n FROM seq").get() as any).n as number;
+
+// Applies rows from another machine. A row that changes nothing is not written, so rows echoed back stop there.
+// Returns how many rows changed and the asks that arrived open, so the user can be told.
+function importRows(text: string): { n: number; asks: any[] } {
   const d = db();
   let n = 0;
+  const asks: any[] = [];
   const newer = (a?: string | null, b?: string | null) => (a ?? "") > (b ?? "");
   d.transaction(() => {
     for (const line of text.split("\n")) {
@@ -621,24 +731,41 @@ function importRows(text: string): number {
       if (r.t === "tabs") {
         const cur = d.query("SELECT updated_at FROM tabs WHERE name = ?").get(r.name) as any;
         if (!cur || newer(r.updated_at, cur.updated_at)) {
-          d.query("INSERT OR REPLACE INTO tabs(name, area, state, task, blocked_on, updated_at) VALUES(?, ?, ?, ?, ?, ?)").run(r.name, r.area, r.state, r.task, r.blocked_on, r.updated_at); n++;
+          d.query(`INSERT INTO tabs(name, area, state, task, blocked_on, updated_at, machine) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(name) DO UPDATE SET area = ?2, state = ?3, task = ?4, blocked_on = ?5, updated_at = ?6, machine = ?7`)
+            .run(r.name, r.area, r.state, r.task, r.blocked_on, r.updated_at, r.machine ?? null); n++;
         }
       } else if (r.t === "memory") {
         const cur = d.query("SELECT updated_at FROM memory WHERE key = ?").get(r.key) as any;
         if (!cur || newer(r.updated_at, cur.updated_at)) {
-          d.query("INSERT OR REPLACE INTO memory(key, value, tab, updated_at) VALUES(?, ?, ?, ?)").run(r.key, r.value, r.tab, r.updated_at); n++;
+          d.query(`INSERT INTO memory(key, value, tab, updated_at) VALUES(?1, ?2, ?3, ?4)
+            ON CONFLICT(key) DO UPDATE SET value = ?2, tab = ?3, updated_at = ?4`).run(r.key, r.value, r.tab, r.updated_at); n++;
         }
       } else if (r.t === "messages") {
-        n += d.query("INSERT OR IGNORE INTO messages(uid, to_tab, from_tab, kind, ref, body, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)").run(r.uid, r.to_tab, r.from_tab, r.kind, r.ref, r.body, r.created_at).changes;
+        const c = d.query("INSERT OR IGNORE INTO messages(uid, to_tab, to_machine, from_tab, kind, ref, body, created_at, read_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(r.uid, r.to_tab, r.to_machine ?? null, r.from_tab, r.kind, r.ref, r.body, r.created_at, r.read_at ?? null).changes;
+        n += c;
+        // Read on the machine that delivered it is read everywhere.
+        if (!c && r.read_at) n += d.query("UPDATE messages SET read_at = ? WHERE uid = ? AND read_at IS NULL").run(r.read_at, r.uid).changes;
       } else if (r.t === "asks") {
         const cur = d.query("SELECT updated_at, status FROM asks WHERE uid = ?").get(r.uid) as any;
-        if (!cur) n += d.query("INSERT INTO asks(uid, from_tab, question, status, answer, answered_by, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)").run(r.uid, r.from_tab, r.question, r.status, r.answer, r.answered_by ?? null, r.created_at, r.updated_at).changes;
-        else if (r.status === "closed" && cur.status === "open") n += d.query("UPDATE asks SET status = 'closed', answer = ?, answered_by = ?, updated_at = ? WHERE uid = ?").run(r.answer, r.answered_by ?? null, r.updated_at, r.uid).changes;
+        if (!cur) {
+          const a = d.query("INSERT INTO asks(uid, from_tab, question, status, answer, answered_by, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?) RETURNING id")
+            .get(r.uid, r.from_tab, r.question, r.status, r.answer, r.answered_by ?? null, r.created_at, r.updated_at) as any;
+          n++;
+          if (r.status === "open") asks.push({ id: a.id, from_tab: r.from_tab, question: r.question });
+        } else if (r.status === "closed" && cur.status === "open") n += d.query("UPDATE asks SET status = 'closed', answer = ?, answered_by = ?, updated_at = ? WHERE uid = ?").run(r.answer, r.answered_by ?? null, r.updated_at, r.uid).changes;
       } else if (r.t === "events") {
         n += d.query("INSERT OR IGNORE INTO events(uid, kind, ref, at, from_tab) VALUES(?, ?, ?, ?, ?)").run(r.uid, r.kind, r.ref, r.at, r.from_tab).changes;
       }
     }
   })();
+  return { n, asks };
+}
+
+async function takeRows(text: string): Promise<number> {
+  const { n, asks } = importRows(text);
+  for (const a of asks) await askNote(a);
   return n;
 }
 
@@ -653,6 +780,8 @@ function cmdJoin(args: string[]) {
 }
 
 // ---------- peers: machines talk to each other over HTTP ----------
+// Every request carries x-ops-auth: "<unix seconds>.<hmac(secret, seconds + method + path)>", accepted within
+// five minutes, so the fleet secret never crosses the wire. Bodies are AES-256-GCM sealed with a key derived from it.
 
 const PEER_PORT = 5299;
 
@@ -668,22 +797,68 @@ function peerUrl(u: string): string {
   return url.origin;
 }
 
-async function syncPeer(m: any, url: string): Promise<string> {
-  const headers = { authorization: `Bearer ${fleetSecret(m)}`, "x-ops-machine": m.name };
+const authSig = (secret: string, ts: string, method: string, path: string) => createHmac("sha256", secret).update(`${ts}\n${method}\n${path}`).digest("hex");
+const authHeader = (secret: string, method: string, path: string) => { const ts = String(Math.floor(Date.now() / 1000)); return `${ts}.${authSig(secret, ts, method, path)}`; };
+function authOk(secret: string, header: string | null, method: string, path: string): boolean {
+  const [ts, sig] = (header ?? "").split(".");
+  if (!ts || !sig || Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
+  const want = authSig(secret, ts, method, path);
+  return sig.length === want.length && timingSafeEqual(Buffer.from(sig), Buffer.from(want));
+}
+const boxKey = (secret: string) => createHash("sha256").update(`ops-fleet-box\n${secret}`).digest();
+function seal(secret: string, text: string): Uint8Array {
+  const iv = randomBytes(12);
+  const c = createCipheriv("aes-256-gcm", boxKey(secret), iv);
+  const ct = Buffer.concat([c.update(text, "utf8"), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]);
+}
+function unseal(secret: string, buf: Uint8Array): string {
+  const b = Buffer.from(buf);
+  const dc = createDecipheriv("aes-256-gcm", boxKey(secret), b.subarray(0, 12));
+  dc.setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([dc.update(b.subarray(28)), dc.final()]).toString("utf8");
+}
+
+// Pull what changed there since last time, push what changed here since last time.
+async function syncPeer(m: any, url: string, full = false): Promise<string> {
+  const secret = fleetSecret(m);
+  const d = db();
+  d.query("INSERT OR IGNORE INTO peer_cursor(url) VALUES(?)").run(url);
+  const cur = full ? { pulled: -1, pushed: -1 } : d.query("SELECT pulled, pushed FROM peer_cursor WHERE url = ?").get(url) as any;
+  const call = (method: string, path: string, body?: Uint8Array) => fetch(`${url}${path}`, {
+    method, body, signal: AbortSignal.timeout(8000),
+    headers: { "x-ops-auth": authHeader(secret, method, path), "x-ops-machine": m.name },
+  });
   try {
-    const got = await fetch(`${url}/ops/v1/rows`, { headers, signal: AbortSignal.timeout(5000) });
+    let path = `/ops/v2/rows?since=${cur.pulled}`;
+    let got = await call("GET", path);
+    if (got.status === 404) return `${url}: that machine runs an older ops (ops update there)`;
     if (got.status === 401) return `${url}: refused (fleet secret differs; run ops peer secret <value> with the other machine's secret)`;
     if (!got.ok) return `${url}: ${got.status}`;
+    let theirSeq = Number(got.headers.get("x-ops-seq") ?? -1);
+    // Their store started over: take everything again.
+    if (theirSeq < cur.pulled) { path = "/ops/v2/rows?since=-1"; got = await call("GET", path); theirSeq = Number(got.headers.get("x-ops-seq") ?? -1); }
     const peerName = got.headers.get("x-ops-machine") ?? url;
-    const n = importRows(await got.text());
-    const put = await fetch(`${url}/ops/v1/rows`, { method: "POST", headers, body: exportRows(), signal: AbortSignal.timeout(5000) });
-    return `${peerName}: ${n} rows in, ${put.ok ? (await put.text()).trim() : `push failed ${put.status}`}`;
+    const n = await takeRows(unseal(secret, new Uint8Array(await got.arrayBuffer())));
+    d.query("UPDATE peer_cursor SET pulled = ? WHERE url = ?").run(theirSeq, url);
+    const mine = seqNow();
+    const out = exportRows(cur.pushed);
+    let pushed = "0 rows taken";
+    if (out) {
+      const put = await call("POST", "/ops/v2/rows", seal(secret, out));
+      if (!put.ok) return `${peerName}: ${n} rows in, push failed ${put.status}`;
+      pushed = unseal(secret, new Uint8Array(await put.arrayBuffer())).trim();
+    }
+    d.query("UPDATE peer_cursor SET pushed = ? WHERE url = ?").run(mine, url);
+    return `${peerName}: ${n} rows in, ${pushed}`;
   } catch (e: any) {
     return `${url}: unreachable (${e.name === "TimeoutError" ? "timeout" : e.code ?? e.message})`;
   }
 }
 
 async function cmdSync(args: string[]) {
+  const full = args.includes("--full");
+  if (full) args.splice(args.indexOf("--full"), 1);
   const m = machineInfo() ?? die("run ops machine init first");
   const dir = args[0] ? resolve(args[0]) : m.fleetDir;
   const peers: string[] = m.peers ?? [];
@@ -692,15 +867,15 @@ async function cmdSync(args: string[]) {
     mkdirSync(dir, { recursive: true });
     let imported = 0, files = 0;
     for (const f of readdirSync(dir).filter((f) => f.endsWith(".jsonl") && f !== `${m.name}.jsonl`)) {
-      imported += importRows(readFileSync(join(dir, f), "utf8")); files++;
+      imported += await takeRows(readFileSync(join(dir, f), "utf8")); files++;
     }
     writeFileSync(join(dir, `${m.name}.jsonl`), exportRows());
     console.log(`sync: ${imported} rows in from ${files} machine(s) in ${dir}, wrote ${m.name}.jsonl`);
   }
-  for (const p of peers) console.log(`sync: ${await syncPeer(m, p)}`);
+  for (const p of peers) console.log(`sync: ${await syncPeer(m, p, full)}`);
 }
 
-function cmdPeer(args: string[]) {
+async function cmdPeer(args: string[]) {
   const sub = args.shift();
   const m = machineInfo() ?? die("run ops machine init first");
   m.peers ??= [];
@@ -709,14 +884,17 @@ function cmdPeer(args: string[]) {
     const u = peerUrl(args[0]);
     if (!m.peers.includes(u)) m.peers.push(u);
     saveMachine(m);
-    console.log(`peer: added ${u}; ops serve on that machine, then ops sync (or keep ops serve running here too)`);
+    console.log(`peer: added ${u}; that machine needs the same fleet secret (ops peer secret)`);
+    const started = await ensureServe();
+    if (started) console.log(`peer: ${started}`);
   } else if (sub === "rm") {
     const u = peerUrl(args[0] ?? die("usage: ops peer rm <url>"));
     m.peers = m.peers.filter((p: string) => p !== u);
     saveMachine(m);
+    db().query("DELETE FROM peer_cursor WHERE url = ?").run(u);
     console.log(`peer: removed ${u}`);
   } else if (sub === "secret") {
-    if (args[0]) { m.fleetSecret = args[0]; saveMachine(m); console.log("peer: fleet secret set"); }
+    if (args[0]) { m.fleetSecret = args[0]; saveMachine(m); db().exec("DELETE FROM peer_cursor"); console.log("peer: fleet secret set"); }
     else console.log(fleetSecret(m));
   } else if (sub === "list" || !sub) {
     if (!m.peers.length) console.log("no peers (ops peer add <host[:port]>)");
@@ -724,27 +902,52 @@ function cmdPeer(args: string[]) {
   } else die("usage: ops peer add|rm|list|secret");
 }
 
+// Starts ops serve in the background when this machine has peers and nothing listens on the peer port yet.
+async function ensureServe(): Promise<string | null> {
+  const m = machineInfo();
+  if (!m?.peers?.length || process.env.OPS_NO_SERVE === "1") return null;
+  if (await portOpen(PEER_PORT)) return null;
+  mkdirSync(HOME_OPS, { recursive: true });
+  const log = join(HOME_OPS, "serve.log");
+  const fd = openSync(log, "a");
+  const [exe, ...pre] = selfCommand();
+  const child = spawn(exe, [...pre, "serve"], { detached: true, stdio: ["ignore", fd, fd], windowsHide: true });
+  child.unref();
+  return `serve started in the background (pid ${child.pid}), log ${log}`;
+}
+
 // Serves this machine's rows to peers and pulls from them every few seconds.
 async function cmdServe(args: string[]) {
+  if (args[0] === "install" || args[0] === "uninstall") return serveAutostart(args[0] === "install");
   const port = Number(flag(args, "--port") ?? PEER_PORT);
   const host = flag(args, "--host") ?? "0.0.0.0";
   const every = Number(flag(args, "--every") ?? 5);
   const m = machineInfo() ?? die("run ops machine init first");
   const secret = fleetSecret(m);
-  const authed = (r: Request) => {
-    const got = r.headers.get("authorization") ?? "";
-    const want = `Bearer ${secret}`;
-    return got.length === want.length && timingSafeEqual(Buffer.from(got), Buffer.from(want));
-  };
   Bun.serve({
     port, hostname: host,
     async fetch(r) {
       const url = new URL(r.url);
-      if (url.pathname === "/ops/v1/hello") return new Response(`ops ${VERSION}\n`, { headers: { "x-ops-machine": m.name } });
-      if (url.pathname !== "/ops/v1/rows") return new Response("not found\n", { status: 404 });
-      if (!authed(r)) return new Response("fleet secret required\n", { status: 401 });
-      if (r.method === "GET") return new Response(exportRows(), { headers: { "content-type": "application/x-ndjson", "x-ops-machine": m.name } });
-      if (r.method === "POST") return new Response(`${importRows(await r.text())} rows taken\n`);
+      const sec = machineInfo()?.fleetSecret ?? secret;
+      const headers = { "x-ops-machine": m.name };
+      if (url.pathname === "/ops/v2/hello") return new Response(`ops ${VERSION}\n`, { headers });
+      if (url.pathname !== "/ops/v2/rows") return new Response("not found\n", { status: 404 });
+      if (!authOk(sec, r.headers.get("x-ops-auth"), r.method, url.pathname + url.search)) return new Response("fleet secret required\n", { status: 401 });
+      try {
+        if (r.method === "GET") {
+          const since = Number(url.searchParams.get("since") ?? -1);
+          const d = db();
+          // Read the seq and the rows in one snapshot so nothing falls between the two.
+          const [seq, rows] = d.transaction(() => [seqNow(), exportRows(since)] as const)();
+          return new Response(seal(sec, rows), { headers: { ...headers, "content-type": "application/octet-stream", "x-ops-seq": String(seq) } });
+        }
+        if (r.method === "POST") {
+          const n = await takeRows(unseal(sec, new Uint8Array(await r.arrayBuffer())));
+          return new Response(seal(sec, `${n} rows taken\n`), { headers });
+        }
+      } catch {
+        return new Response("bad request\n", { status: 400 });
+      }
       return new Response("method\n", { status: 405 });
     },
   });
@@ -759,6 +962,43 @@ async function cmdServe(args: string[]) {
   }
 }
 
+// Start ops serve at login, hidden: a Startup-folder script on Windows, a LaunchAgent on macOS, a systemd user unit on Linux.
+function serveAutostart(on: boolean) {
+  const cmd = [...selfCommand(), "serve"];
+  const os = platform();
+  if (os === "win32") {
+    const f = join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "ops-serve.vbs");
+    if (!on) { rmSync(f, { force: true }); return console.log("serve: no longer starts at login"); }
+    const line = cmd.map((c) => `""${c}""`).join(" ");
+    writeFileSync(f, `CreateObject("WScript.Shell").Run "${line}", 0, False\r\n`);
+    return console.log(`serve: starts hidden at login (${f})`);
+  }
+  if (os === "darwin") {
+    const f = join(homedir(), "Library", "LaunchAgents", "ops.serve.plist");
+    if (!on) { spawnSync("launchctl", ["unload", "-w", f], { stdio: "ignore" }); rmSync(f, { force: true }); return console.log("serve: no longer starts at login"); }
+    const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(f, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>ops.serve</string>
+<key>ProgramArguments</key><array>${cmd.map((c) => `<string>${esc(c)}</string>`).join("")}</array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+<key>StandardOutPath</key><string>${esc(join(HOME_OPS, "serve.log"))}</string>
+<key>StandardErrorPath</key><string>${esc(join(HOME_OPS, "serve.log"))}</string>
+</dict></plist>
+`);
+    spawnSync("launchctl", ["load", "-w", f], { stdio: "ignore" });
+    return console.log(`serve: starts at login (${f})`);
+  }
+  const f = join(homedir(), ".config", "systemd", "user", "ops-serve.service");
+  if (!on) { spawnSync("systemctl", ["--user", "disable", "--now", "ops-serve"], { stdio: "ignore" }); rmSync(f, { force: true }); return console.log("serve: no longer starts at login"); }
+  mkdirSync(dirname(f), { recursive: true });
+  writeFileSync(f, `[Unit]\nDescription=ops peer sync\n\n[Service]\nExecStart=${cmd.map((c) => (/\s/.test(c) ? `"${c}"` : c)).join(" ")}\nRestart=always\n\n[Install]\nWantedBy=default.target\n`);
+  const r = spawnSync("systemctl", ["--user", "enable", "--now", "ops-serve"], { encoding: "utf8" });
+  console.log(r.status === 0 ? `serve: starts at login (${f})` : `serve: wrote ${f}; enable it with systemctl --user enable --now ops-serve`);
+}
+
 // ---------- MCP: ops as tools inside any Claude Code session ----------
 
 function claimName(base: string): string {
@@ -768,7 +1008,9 @@ function claimName(base: string): string {
     const name = i === 1 ? base : `${base}-${i}`;
     const row = d.query("SELECT pid FROM sessions WHERE name = ?").get(name) as any;
     if (!row || row.pid === process.pid || !alive(row.pid)) {
-      d.query("INSERT OR REPLACE INTO sessions(name, pid, cwd, started_at) VALUES(?, ?, ?, ?)").run(name, process.pid, process.cwd(), now());
+      // Claude Code's own session id lets its hooks find this ops session.
+      d.query("INSERT OR REPLACE INTO sessions(name, pid, cwd, started_at, claude_session) VALUES(?, ?, ?, ?, ?)")
+        .run(name, process.pid, process.cwd(), now(), process.env.CLAUDE_CODE_SESSION_ID ?? null);
       return name;
     }
   }
@@ -782,7 +1024,9 @@ const MCP_INSTRUCTIONS = `ops connects this Claude Code session with the other s
 You have a session name (see whoami); other sessions send to it. Use these tools yourself; the user does not type ops commands.
 - At the start of work, call context. When you start or switch a task, call state_set.
 - To hand work to another session, call send with a pointer (a file path, branch or commit) and one line, not a log.
-- When you are waiting on another session or the user, call watch instead of polling.
+- When you are waiting on another session or the user, call watch with background: true and run the line it returns with your shell tool in the background; you are woken when something arrives and can keep working meanwhile. (watch without background blocks until then.)
+- Messages and answers that arrive while you work are also added when your turn ends or the user types.
+- status gives the whole picture: live sessions, other machines, open asks, recent events.
 - Questions and approvals for the user go through ask, never through send. The user answers in whichever session they are typing in.
 - Open asks from any session are added to your context when the user types. Mention them. When the user answers one in their own words ("yes to #4", "merge it"), call answer with what they said. Never answer an ask on your own judgment.
 - Shared facts across sessions: mem_get / mem_set. Landings and gate results: event.
@@ -803,8 +1047,9 @@ const TOOLS: { name: string; description: string; inputSchema: any; argv: (a: an
   { name: "send", description: "Send a message to another session: a pointer plus one line.", inputSchema: S({ to: str("session name"), kind: { type: "string", enum: KINDS }, ref: str("file, branch or commit; optional"), body: str("one line") }, ["to", "kind"]),
     argv: (a) => ["send", a.to, a.kind, a.ref || "-", ...(a.body ? [a.body] : [])] },
   { name: "inbox", description: "Unread messages for this session; marks them read unless peek.", inputSchema: S({ peek: bool("leave unread") }), argv: (a) => ["inbox", ...(a.peek ? ["--peek"] : [])] },
-  { name: "watch", description: "Wait until a message, an answer to one of your asks, or (with events) an event arrives. Use instead of polling.", inputSchema: S({ timeout_s: num("default 300, max 1800"), events: bool("also wake on events") }),
-    argv: (a) => ["__watch", String(Math.min(Number(a.timeout_s ?? 300), 1800)), a.events ? "1" : ""] },
+  { name: "watch", description: "Wait until a message, an answer to one of your asks, or (with events) an event arrives. Use instead of polling. With background: returns a command to run in the background with your shell tool; it exits, waking you, when something arrives.", inputSchema: S({ timeout_s: num("default 300, max 1800; background default 3600"), events: bool("also wake on events"), background: bool("return a background command instead of blocking") }),
+    argv: (a) => a.background ? ["__watchbg", String(Number(a.timeout_s ?? 3600)), a.events ? "1" : ""] : ["__watch", String(Math.min(Number(a.timeout_s ?? 300), 1800)), a.events ? "1" : ""] },
+  { name: "status", description: "Everything at a glance: live sessions here, sessions on other machines, open asks, recent events.", inputSchema: S(), argv: () => ["status"] },
   { name: "ask", description: "Ask the user a question or for an approval. They answer with ops answer.", inputSchema: S({ question: str("the question") }, ["question"]), argv: (a) => ["ask", a.question] },
   { name: "asks", description: "Open asks (all: closed ones too).", inputSchema: S({ all: bool("include closed") }), argv: (a) => ["asks", ...(a.all ? ["--all"] : [])] },
   { name: "answer", description: "Close an ask with the user's answer. Call it only when the user gave that answer in this conversation; pass their words. Never decide an ask yourself.", inputSchema: S({ id: num("ask id"), answer: str("the user's answer, in their words") }, ["id", "answer"]), argv: (a) => ["answer", String(a.id), a.answer] },
@@ -837,6 +1082,7 @@ async function cmdMcp(args: string[]) {
   // Never let a stray log corrupt the protocol stream.
   console.log = (...a: any[]) => console.error(...a);
   TAB_OVERRIDE = claimName(process.env.OPS_TAB?.trim() || me());
+  ensureServe().catch(() => {});
   const release = () => { try { db().query("DELETE FROM sessions WHERE name = ? AND pid = ?").run(TAB_OVERRIDE!, process.pid); } catch {} };
   process.on("exit", release);
   process.on("SIGINT", () => process.exit(0));
@@ -861,6 +1107,10 @@ async function cmdMcp(args: string[]) {
       if (argv[0] === "__watch") {
         const lines = await watchLines(me(), Number(argv[1]), argv[2] === "1");
         r = { text: lines ? lines.join("\n") : "nothing new before the timeout", isError: false };
+      } else if (argv[0] === "__watchbg") {
+        const line = [...selfCommand(), "watch", "--as", me(), "--timeout", argv[1], ...(argv[2] === "1" ? ["--events"] : [])]
+          .map((c) => (/[\s\\]/.test(c) ? `"${c.replace(/\\/g, "/")}"` : c)).join(" ");
+        r = { text: `Run this with your shell tool in the background (run_in_background); when it exits, its output is what arrived:\n${line}`, isError: false };
       } else if (argv[0] === "__whoami") {
         r = { text: [`you are ${me()} (cwd ${process.cwd()})`, ...liveSessions().filter((s) => s.name !== me()).map((s) => `other session: ${s.name} in ${s.cwd}`)].join("\n"), isError: false };
       } else if (argv[0] === "__rename") {
@@ -916,40 +1166,132 @@ function mcpInstall(args: string[]) {
   installPromptHook(scope);
 }
 
-// Adds (or refreshes) the UserPromptSubmit hook that shows open asks, leaving every other setting alone.
-function installPromptHook(scope: string) {
-  const file = scope === "user" ? join(homedir(), ".claude", "settings.json") : join(process.cwd(), ".claude", "settings.json");
-  const command = [...selfCommand(), "hook", "prompt"].map((c) => `"${c.replace(/\\/g, "/")}"`).join(" ");
+const settingsFile = (scope: string) => scope === "user" ? join(homedir(), ".claude", "settings.json") : join(process.cwd(), ".claude", "settings.json");
+const isOpsHook = (h: any) => typeof h?.command === "string" && / hook (prompt|stop)$/.test(h.command) && /ops/.test(h.command);
+
+// Adds (or refreshes) ops's two Claude Code hooks, leaving every other setting alone:
+// UserPromptSubmit (open asks and arrivals reach whichever session you type in) and Stop (arrivals keep a session going).
+function installPromptHook(scope: string, remove = false) {
+  const file = settingsFile(scope);
+  const command = (kind: string) => [...selfCommand(), "hook", kind].map((c) => `"${c.replace(/\\/g, "/")}"`).join(" ");
   let cfg: any = {};
   if (existsSync(file)) {
     try { cfg = JSON.parse(readFileSync(file, "utf8")); } catch {
-      console.log(`hook: ${file} is not valid JSON; left it alone. Add a UserPromptSubmit hook running: ${command}`);
+      console.log(`hook: ${file} is not valid JSON; left it alone.${remove ? "" : ` Add a UserPromptSubmit hook running: ${command("prompt")}`}`);
       return;
     }
-  }
+  } else if (remove) return;
+  const before = JSON.stringify(cfg);
   cfg.hooks ??= {};
-  const isOps = (h: any) => typeof h?.command === "string" && / hook prompt$/.test(h.command) && /ops/.test(h.command);
-  const groups = (cfg.hooks.UserPromptSubmit ?? [])
-    .map((g: any) => ({ ...g, hooks: (g.hooks ?? []).filter((h: any) => !isOps(h)) }))
-    .filter((g: any) => g.hooks.length);
-  groups.push({ hooks: [{ type: "command", command, timeout: 10 }] });
-  cfg.hooks.UserPromptSubmit = groups;
+  for (const [event, kind] of [["UserPromptSubmit", "prompt"], ["Stop", "stop"]]) {
+    const groups = (cfg.hooks[event] ?? [])
+      .map((g: any) => ({ ...g, hooks: (g.hooks ?? []).filter((h: any) => !isOpsHook(h)) }))
+      .filter((g: any) => g.hooks.length);
+    if (!remove) groups.push({ hooks: [{ type: "command", command: command(kind), timeout: 10 }] });
+    if (groups.length) cfg.hooks[event] = groups; else delete cfg.hooks[event];
+  }
+  if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
+  if (remove && JSON.stringify(cfg) === before) return;
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
-  console.log(`hook: open asks now reach whichever session you type in (${scope} settings)`);
+  console.log(remove ? `hook: ops hooks removed (${scope} settings)` : `hook: asks and messages now reach whichever session you type in, and wake a session that ends its turn (${scope} settings)`);
+}
+
+// ---------- status: the whole picture in one call ----------
+
+async function cmdStatus() {
+  const d = db();
+  const out: string[] = [];
+  const live = liveSessions();
+  out.push(`## sessions on ${myMachine()} (${live.length} live)`);
+  for (const s of live) {
+    const t = d.query("SELECT * FROM tabs WHERE name = ?").get(s.name) as any;
+    const unread = (d.query(`SELECT COUNT(*) AS n FROM messages WHERE ${FOR_ME} AND read_at IS NULL`).get(s.name, myMachine()) as any).n;
+    out.push(`${s.name}: ${t?.task ?? "-"}${t?.blocked_on ? ` [blocked on ${t.blocked_on}]` : ""}${unread ? ` (${unread} unread)` : ""}  ${s.cwd ?? ""}`);
+  }
+  const day = new Date(Date.now() - 864e5).toISOString();
+  const away = d.query("SELECT * FROM tabs WHERE machine IS NOT NULL AND machine != ? AND updated_at > ? ORDER BY machine, updated_at DESC").all(myMachine(), day) as any[];
+  if (away.length) { out.push("## other machines (last 24h)"); away.forEach((t) => out.push(fmtTab(t))); }
+  const asks = d.query("SELECT * FROM asks WHERE status = 'open' ORDER BY id").all() as any[];
+  out.push(`## open asks (${asks.length})`);
+  asks.forEach((a) => out.push(`#${a.id} from ${a.from_tab}: ${one(a.question)}`));
+  const ev = d.query("SELECT * FROM events ORDER BY id DESC LIMIT 5").all() as any[];
+  if (ev.length) { out.push("## recent events"); ev.reverse().forEach((e) => out.push(fmtEvent(e))); }
+  const m = machineInfo();
+  if (m?.peers?.length) out.push(`peers: ${m.peers.length}, serve ${(await portOpen(PEER_PORT)) ? "running" : "not running"}`);
+  console.log(out.join("\n"));
+}
+
+// ---------- update and uninstall ----------
+
+const BASE = () => (process.env.OPS_BASE || "https://ops.vlerp.dev").replace(/\/$/, "");
+function platformFile(): string {
+  const os = platform(), arch = process.arch;
+  if (os === "win32") return "ops-windows-x64.exe";
+  if (os === "darwin") return arch === "arm64" ? "ops-darwin-arm64" : "ops-darwin-x64";
+  return "ops-linux-x64";
+}
+const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+
+async function cmdUpdate(args: string[]) {
+  if (FROM_SOURCE) return console.log(`update: running from a source checkout (${OPS_DIR}); git pull there instead`);
+  const file = platformFile();
+  const exe = process.execPath;
+  let sums: string;
+  try {
+    const r = await fetch(`${BASE()}/SHA256SUMS`, { signal: AbortSignal.timeout(15000) });
+    if (!r.ok) die(`update: SHA256SUMS ${r.status}`);
+    sums = await r.text();
+  } catch (e: any) { if (e instanceof OpsError) throw e; die(`update: cannot reach ${BASE()} (${e.message})`); }
+  const want = sums.split("\n").map((l) => l.trim().split(/\s+\*?/)).find((p) => p[1] === file)?.[0];
+  if (!want) die(`update: no ${file} in SHA256SUMS`);
+  if (sha256(readFileSync(exe)) === want) return console.log(`update: up to date (ops ${VERSION})`);
+  const published = await fetch(`${BASE()}/VERSION`, { signal: AbortSignal.timeout(15000) }).then((r) => (r.ok ? r.text() : ""), () => "");
+  if (args.includes("--check")) return console.log(`update: ops ${published.trim() || "(another build)"} is published, this is ${VERSION}; ops update installs it`);
+  const bin = new Uint8Array(await (await fetch(`${BASE()}/dl/${file}`, { signal: AbortSignal.timeout(300000) })).arrayBuffer());
+  if (sha256(bin) !== want) die("update: download does not match SHA256SUMS; kept the current ops");
+  const fresh = `${exe}.new`;
+  writeFileSync(fresh, bin);
+  if (platform() === "win32") {
+    // A running exe cannot be overwritten on Windows, but it can be renamed out of the way.
+    try { rmSync(`${exe}.old`, { force: true }); } catch {}
+    renameSync(exe, `${exe}.old`);
+    renameSync(fresh, exe);
+  } else {
+    chmodSync(fresh, 0o755);
+    renameSync(fresh, exe);
+  }
+  const v = spawnSync(exe, ["version"], { encoding: "utf8" }).stdout.trim();
+  console.log(`update: ops ${VERSION} -> ${v || "new"} at ${exe}; running sessions pick it up when Claude Code restarts them`);
+}
+
+function cmdUninstall(args: string[]) {
+  const purge = args.includes("--purge");
+  const shell = platform() === "win32";
+  for (const scope of ["user", "project"]) {
+    spawnSync("claude", ["mcp", "remove", "-s", scope, "ops"], { stdio: "ignore", shell });
+    installPromptHook(scope, true);
+  }
+  console.log("uninstall: ops is no longer registered with Claude Code");
+  serveAutostart(false);
+  if (purge) { rmSync(HOME_OPS, { recursive: true, force: true }); console.log(`uninstall: removed ${HOME_OPS}`); }
+  else console.log(`uninstall: kept the store in ${HOME_OPS} (--purge removes it)`);
+  console.log(FROM_SOURCE ? `uninstall: the source checkout ${OPS_DIR} is yours to delete` : `uninstall: delete the binary to finish: ${process.execPath}`);
 }
 
 const HELP = `ops ${VERSION}: coordination for Claude Code sessions. Usually Claude runs these through the MCP tools (ops mcp install).
   sessions   ops state set "<task>" [--blocked-on X]   ops state get [name|--all]   ops context
              ops send <session> <handoff|request|verdict|note> <ref|-> [body]   ops inbox [--peek]
-             ops watch [--timeout S] [--events]        ops open <name> [--project slug|--in dir] [--print|--window] ["prompt"]
+             ops watch [--timeout S] [--events]        ops status        ops open <name> [--project slug|--in dir] [--print|--window] ["prompt"]
   user       ops ask "<question>"   ops asks [--all]   ops answer <id> "<answer>"   (or just answer in any Claude Code session)
   shared     ops mem get [key]      ops mem set <key> <value>   ops event <kind> [ref]   ops events [--since ID]
   projects   ops init <slug>   ops start <slug>   ops up|ps|down [slug] [--only name]   ops model <name> <prompt-file>
-  machines   ops machine init [--name N] [--role R]   ops serve [--port 5299]   ops peer add|rm|list|secret
-             ops sync   ops join <shared-folder>
-  claude     ops mcp install [--scope user|project]   ops mcp (the stdio server)
-env: OPS_TAB (session name), OPS_DB (store, default ~/.ops/ops.db), OPS_ROOT (projects root), OPS_MODEL_URL`;
+  machines   ops machine init [--name N] [--role R]   ops serve [--port 5299] | serve install|uninstall
+             ops peer add|rm|list|secret   ops sync [--full]   ops join <shared-folder>   (send to name@machine)
+  claude     ops mcp install [--scope user|project]   ops mcp (the stdio server)   ops hook prompt|stop
+  install    ops update [--check]   ops uninstall [--purge]   ops version
+any command: --as <session> acts as that session
+env: OPS_TAB (session name), OPS_DB (store, default ~/.ops/ops.db), OPS_ROOT (projects root), OPS_MODEL_URL, OPS_NOTIFY=0`;
 
 async function dispatch(cmd: string | undefined, rest: string[]) {
   switch (cmd) {
@@ -978,11 +1320,17 @@ async function dispatch(cmd: string | undefined, rest: string[]) {
     case "serve": return cmdServe(rest);
     case "mcp": return cmdMcp(rest);
     case "hook": return cmdHook(rest);
+    case "status": return cmdStatus();
+    case "update": return cmdUpdate(rest);
+    case "uninstall": return cmdUninstall(rest);
     case "version": case "--version": return console.log(VERSION);
     case undefined: case "help": case "-h": case "--help": return console.log(HELP);
     default: die(`unknown command ${cmd}; try ops help`);
   }
 }
 
-const [cmd, ...rest] = Bun.argv.slice(2);
+const argv = Bun.argv.slice(2);
+const asAt = argv.indexOf("--as");
+if (asAt >= 0) { TAB_OVERRIDE = argv[asAt + 1] || die("--as needs a session name"); argv.splice(asAt, 2); }
+const [cmd, ...rest] = argv;
 await dispatch(cmd, rest);

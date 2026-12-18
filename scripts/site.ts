@@ -14,6 +14,7 @@ mkdirSync(join(pub, "dl", "parts"), { recursive: true });
 for (const f of ["install.sh", "install.ps1"]) copyFileSync(join(site, "static", f), join(pub, f));
 const sumsText = readFileSync(join(dist, "SHA256SUMS"), "utf8");
 writeFileSync(join(pub, "SHA256SUMS"), sumsText);
+writeFileSync(join(pub, "VERSION"), readFileSync(join(root, "src", "ops.ts"), "utf8").match(/const VERSION = "([^"]+)"/)![1] + "\n");
 const sums = Object.fromEntries(sumsText.trim().split("\n").map((l) => { const [h, f] = l.split(/\s+/); return [f, h]; }));
 
 const manifest: Record<string, { size: number; sha256: string; parts: string[] }> = {};
@@ -41,7 +42,8 @@ const TOOLS: [string, string][] = [
   ["whoami / rename", "this session's name and the other live sessions; pick a clearer name"],
   ["state_set / state_get", "say what this session is doing; see what the others are doing"],
   ["send / inbox", "a pointer plus one line to another session; read what came in"],
-  ["watch", "wait until a message, an answer or an event arrives, instead of polling"],
+  ["watch", "wait until a message, an answer or an event arrives, instead of polling; with background: true it returns a line Claude runs in the background, so the session keeps working and wakes when something arrives"],
+  ["status", "one view of everything: live sessions and their tasks, other machines' sessions, open asks, recent events, peers"],
   ["ask / asks / answer", "questions and approvals for you; you answer by replying in whichever session you are typing in"],
   ["mem_get / mem_set", "shared facts every session reads"],
   ["event / events", "landings, deploys, gate results"],
@@ -52,22 +54,25 @@ const TOOLS: [string, string][] = [
 ];
 const GROUPS: { title: string; cmds: Cmd[] }[] = [
   { title: "Setup", cmds: [
-    { usage: "ops mcp install [--scope user|project]", what: "Registers ops as an MCP server with Claude Code (claude mcp add) and adds the prompt hook to your Claude Code settings, leaving the rest alone. The installers do this for you when claude is on the PATH.", example: "ops mcp install" },
+    { usage: "ops mcp install [--scope user|project]", what: "Registers ops as an MCP server with Claude Code (claude mcp add) and adds the prompt and stop hooks to your Claude Code settings, leaving the rest alone. The installers do this for you when claude is on the PATH.", example: "ops mcp install" },
     { usage: "ops machine init [--name N] [--role pc|mac|laptop]", what: "Records this machine's name, OS, role and projects folder in ~/.ops/machine.json. Rerunning keeps the file.", example: "ops machine init --role laptop" },
+    { usage: "ops update [--check]  /  ops uninstall [--purge]  /  ops version", what: "update downloads the published build for this OS, checks its SHA-256 and replaces the running binary. uninstall removes the MCP registration, the hooks and serve autostart; --purge also deletes ~/.ops.", example: "ops update" },
     { usage: "ops init <slug> / ops start <slug>", what: "Creates a project with defaults: folder, git repo, .gitignore, ops.json, a CLAUDE.md that tells Claude how to coordinate, and a SessionStart hook that runs ops context. Never overwrites a file. start runs init the first time, then shows the handoff, open asks and task.", example: "ops start tram-game" },
   ]},
   { title: "Sessions", cmds: [
     { usage: 'ops state set "<task>" [--blocked-on X]  /  ops state get [name | --all]', what: "What a session is doing, or what all of them are doing.", example: "ops state get --all" },
-    { usage: "ops send <session> <handoff|request|verdict|note> <ref | -> [body]", what: "A short message to another session. ref is a pointer: a file, a commit, a URL. Pointers, not logs.", example: 'ops send reviewer request shots/tram.png "gate passed"' },
+    { usage: "ops send <session[@machine]> <handoff|request|verdict|note> <ref | -> [body]", what: "A short message to another session, on this machine or another (reviewer@laptop). ref is a pointer: a file, a commit, a URL. Pointers, not logs.", example: 'ops send reviewer request shots/tram.png "gate passed"' },
     { usage: "ops inbox [--since ID] [--peek]", what: "Unread messages; marks them read unless --peek." },
     { usage: "ops watch [--timeout S] [--events]", what: "Blocks until a message, an answer to one of my asks, or (with --events) an event arrives. Exits 2 on timeout." },
     { usage: 'ops open <name> [--project slug | --in dir] [--print | --window] ["first prompt"]', what: "Starts claude as session <name>. Inside tmux: a new tmux window. Inside an app that announces itself and isn't a plain terminal: prints the line for Claude to run in a tab it opens with that app's own tool (--print always does this; --window opens an OS terminal anyway). Otherwise a Windows Terminal tab, a Terminal or iTerm window, or your Linux terminal. --dry-run shows what it would run.", example: 'ops open reviewer "review the tram fix"' },
     { usage: "ops context", what: "Everything a session needs, in at most 150 lines. The SessionStart hook and the context tool run it." },
+    { usage: "ops status", what: "Live sessions with their tasks and unread counts, sessions on other machines, open asks, recent events, peers and whether serve is running." },
+    { usage: "ops --as <session> <command>", what: "Runs any command as the named session, for scripts and background watches." },
   ]},
   { title: "Asks", cmds: [
     { usage: "ops asks [--all]  /  ops answer <id> \"<answer>\"", what: "Open questions, and closing one from a plain shell. Usually you just answer in a Claude Code session instead.", example: "ops answer 1 yes" },
     { usage: 'ops ask "<question>"', what: "File a question (sessions do this through the ask tool)." },
-    { usage: "ops hook prompt", what: "The UserPromptSubmit hook ops mcp install adds: when you type in any session, asks opened since that session last saw them are added to its context." },
+    { usage: "ops hook prompt  /  ops hook stop", what: "The hooks ops mcp install adds. When you type in any session, new asks, answers and messages for it are added to its context. When a session would stop while something has arrived for it, it carries on and handles that first. New asks also raise a desktop notification (OPS_NOTIFY=0 turns that off)." },
   ]},
   { title: "Shared", cmds: [
     { usage: "ops mem get [key]  /  ops mem set <key> <value>", what: "Shared facts every session reads. The value can come from stdin.", example: "ops mem set router.port 5170" },
@@ -78,9 +83,9 @@ const GROUPS: { title: string; cmds: Cmd[] }[] = [
     { usage: "ops model <name> <prompt-file>", what: "Sends the prompt to an OpenAI-compatible endpoint (OPS_MODEL_URL, or mem model.url, default a local Ollama) and prints the path of the output file." },
   ]},
   { title: "Machines", cmds: [
-    { usage: "ops serve [--port 5299] [--host H]", what: "Serves this machine's store to its peers and pulls from them every 5 seconds. Every request needs the fleet secret." },
+    { usage: "ops serve [--port 5299] [--host H]  /  ops serve install | uninstall", what: "Serves this machine's store to its peers and pulls from them every 5 seconds. Requests are signed with the fleet secret and bodies are encrypted with it, and only rows changed since the last sync travel. A session starts serve by itself when peers exist; serve install makes it start at login instead." },
     { usage: "ops peer add <host[:port]>  /  ops peer list | rm  /  ops peer secret [value]", what: "Names the other machines. All machines in a fleet share one secret: print it on one, set it on the others.", example: "ops peer add asimov.local" },
-    { usage: "ops sync  /  ops join <shared-folder>", what: "Syncs once with the peers, or through a folder every machine can reach (a synced drive) when they cannot reach each other directly." },
+    { usage: "ops sync [--full]  /  ops join <shared-folder>", what: "Syncs once (--full resends everything) with the peers, or through a folder every machine can reach (a synced drive) when they cannot reach each other directly." },
   ]},
 ];
 
@@ -123,7 +128,7 @@ const llms = `# ops
 > ops lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for the user, shared memory, and starting new sessions. Claude uses it through MCP tools, so it works wherever Claude Code runs: terminal managers, agent apps, tmux, an IDE, or plain terminal windows. ops needs no integration with any of them. The user never types ops commands; they talk to Claude. Version ${version}.
 
 ## If a user asked you to set up ops
-1. Run the install line for this OS (below). It installs ops, registers the ops MCP server for every Claude Code session, and adds a prompt hook that shows open asks to whichever session the user types in.
+1. Run the install line for this OS (below). It installs ops, registers the ops MCP server for every Claude Code session, and adds two hooks: one shows open asks to whichever session the user types in, one keeps a session going when a message or answer arrives for it.
 2. If claude was not on the PATH, run: ops mcp install
 3. Tell the user to start new Claude Code sessions (or restart open ones) to get the ops tools. Nothing else to configure.
 4. For several machines, see "Several machines": ops serve, ops peer add, and one shared ops peer secret.
@@ -140,7 +145,7 @@ const llms = `# ops
 The installer checks the SHA-256 against https://ops.vlerp.dev/SHA256SUMS, installs ops to ~/.local/bin, and runs ops mcp install when claude is on the PATH, so every new Claude Code session gets the ops tools and the asks hook. Set OPS_NO_MCP=1 to skip that.
 
 ## Questions for the user
-A session calls ask. When the user next types in any session, the prompt hook adds the open ask to that session's context; Claude mentions it, and when the user answers in their own words, Claude calls answer with them. The asking session's watch wakes with the answer. A session never answers an ask on its own judgment.
+A session calls ask, and the user gets a desktop notification. When the user next types in any session, the prompt hook adds the open ask to that session's context; Claude mentions it, and when the user answers in their own words, Claude calls answer with them. The asking session's watch wakes with the answer. A session never answers an ask on its own judgment.
 Binaries: https://ops.vlerp.dev/dl/<file>, where <file> is one of: ${Object.keys(manifest).join(", ")}.
 
 ## How sessions are named
@@ -155,7 +160,7 @@ ${DEMO}
 \`\`\`
 
 ## Several machines
-Each machine keeps its own SQLite store (WAL, busy timeout), which many local sessions read and write at once. Stores are never shared over a network drive. Machines replicate instead: run ops serve on each, ops peer add the others, and give them one fleet secret. Messages, asks and events carry a global id, so merging is a union with no conflicts. State and memory keys keep the newest write. A closed ask stays closed.
+Each machine keeps its own SQLite store (WAL, busy timeout), which many local sessions read and write at once. Stores are never shared over a network drive. Machines replicate instead: ops peer add the others and give them one fleet secret; sessions start ops serve by themselves (or ops serve install). Requests are signed and bodies encrypted with the secret, and each sync sends only rows changed since the last one. Address a session on another machine as name@machine. Messages, asks and events carry a global id, so merging is a union with no conflicts. State and memory keys keep the newest write. A closed ask stays closed.
 
 ## CLI
 ${GROUPS.map((g) => `### ${g.title}\n` + g.cmds.map((c) => `- ${c.usage}\n  ${c.what}${c.example ? `\n  e.g. ${c.example}` : ""}`).join("\n")).join("\n\n")}
@@ -165,6 +170,7 @@ ${GROUPS.map((g) => `### ${g.title}\n` + g.cmds.map((c) => `- ${c.usage}\n  ${c.
 - OPS_DB: store path (default ~/.ops/ops.db).
 - OPS_ROOT: projects folder (default ~/projects, or root in machine.json).
 - OPS_MODEL_URL: endpoint for ops model.
+- OPS_NOTIFY=0: no desktop notifications for new asks (or notify: "off" in machine.json; notifyUrl there posts them to a webhook).
 
 ## Rules
 - A session writes only its own state and its own messages.
@@ -235,7 +241,7 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <pre>${esc(SH)}</pre>
 <div class="label">Windows (PowerShell)</div>
 <pre>${esc(PS)}</pre>
-<p class="label">The installer checks the binary's SHA-256 against the table below, puts <code>ops</code> in <code>~/.local/bin</code>, and runs <code>ops mcp install</code> when <code>claude</code> is on your PATH. That registers the tools for every Claude Code session and adds one prompt hook so questions reach you. Sessions already open need a restart.</p>
+<p class="label">The installer checks the binary's SHA-256 against the table below, puts <code>ops</code> in <code>~/.local/bin</code>, and runs <code>ops mcp install</code> when <code>claude</code> is on your PATH. That registers the tools for every Claude Code session and adds two hooks so questions reach you and sessions pick up what arrives for them. Sessions already open need a restart.</p>
 
 <h2 id="where">Where it runs</h2>
 <p>Anywhere Claude Code runs. ops isn't a terminal app, and you don't need one.</p>
@@ -250,7 +256,7 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <ul>
 <li>Each session gets a name from its project folder: <code>tram-game</code>, then <code>tram-game-2</code> for the next one there. A session can rename itself (<code>reviewer</code>), and others send to that name.</li>
 <li>The tool instructions tell Claude when to use them: report its task when starting, send pointers instead of logs, <code>watch</code> instead of polling, and send anything that needs you to <code>ask</code>.</li>
-<li>When a session needs you, it files an ask. The next time you type in any session, Claude there tells you about it. Answer in plain words and the waiting session wakes with your answer.</li>
+<li>When a session needs you, it files an ask and you get a desktop notification. The next time you type in any session, Claude there tells you about it. Answer in plain words and the waiting session wakes with your answer.</li>
 <li>Want another session? Ask Claude for one ("start a reviewer for this branch"). It opens one already named, with its first prompt.</li>
 </ul>
 
@@ -266,12 +272,13 @@ ${toolsHtml}
 
 <h2 id="machines">Several machines</h2>
 <p>Each machine keeps its own SQLite store in WAL mode with a busy timeout, which lets every session on that machine read and write at once. ops never puts a store on a network drive, because SQLite locking breaks there. Machines copy rows to each other instead:</p>
-<pre>ops serve                     # on each machine; listens on :5299
-ops peer add asimov.local     # name the other machines
+<pre>ops peer add asimov.local     # name the other machines; serve starts on :5299 by itself
 ops peer secret               # print on one machine, set on the others: ops peer secret &lt;value&gt;</pre>
 <ul>
 <li>Messages, asks and events each carry a global id, so merging two stores means taking the union. Nothing conflicts. A message sent on one machine reaches a session on another within seconds, and <code>watch</code> wakes for it.</li>
 <li>Session state and memory keys keep the newest write. A closed ask stays closed.</li>
+<li>Requests are signed and bodies encrypted with the fleet secret. Each sync sends only what changed since the last one.</li>
+<li>Send to a session on another machine as <code>reviewer@laptop</code>.</li>
 <li>Machines that can't reach each other directly can sync through a shared folder with <code>ops join &lt;folder&gt;</code>.</li>
 </ul>
 
@@ -285,6 +292,7 @@ ${cmdHtml}
 <dt><code>OPS_DB</code></dt><dd>Store path, default <code>~/.ops/ops.db</code>.</dd>
 <dt><code>OPS_ROOT</code></dt><dd>Projects folder, default <code>~/projects</code> or the root in machine.json.</dd>
 <dt><code>OPS_MODEL_URL</code></dt><dd>Endpoint for <code>ops model</code>.</dd>
+<dt><code>OPS_NOTIFY=0</code></dt><dd>No desktop notifications for new asks.</dd>
 </dl>
 
 <h3>Rules</h3>

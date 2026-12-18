@@ -1,6 +1,6 @@
 # ops
 
-Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools (`ops mcp`), so it works wherever Claude Code runs: any terminal, tmux, an IDE or a terminal manager. You don't type ops commands: when a session needs you, Claude tells you in whichever session you're typing in, and you answer in plain words. To set it up, tell Claude: "Set up ops from ops.vlerp.dev".
+Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools (`ops mcp`), so it works wherever Claude Code runs: any terminal, tmux, an IDE or a terminal manager. You don't type ops commands: when a session needs you, Claude tells you in whichever session you're typing in, and you answer in plain words, and new asks raise a desktop notification. To set it up, tell Claude: "Set up ops from ops.vlerp.dev".
 
 Install, the full command reference and a worked example: https://ops.vlerp.dev (for agents: https://ops.vlerp.dev/llms.txt).
 
@@ -11,7 +11,10 @@ Install, the full command reference and a worked example: https://ops.vlerp.dev 
 Each installer checks the binary's SHA-256 against `SHA256SUMS`, installs to `~/.local/bin`, and registers the MCP server with `ops mcp install` when `claude` is on the PATH (`OPS_NO_MCP=1` skips that).
 
 ## Several machines
-One SQLite store per machine (WAL, busy timeout). Machines replicate rows over HTTP: `ops serve` on each, `ops peer add <host>`, one shared `ops peer secret`. Messages, asks and events merge by global id; state and memory keep the newest write.
+One SQLite store per machine (WAL, busy timeout). Machines replicate rows over HTTP: `ops peer add <host>` and one shared `ops peer secret`; sessions start `ops serve` themselves (or `ops serve install` for login autostart). Requests are HMAC-signed, bodies AES-GCM encrypted with the secret, and each sync sends only rows changed since the last. Messages, asks and events merge by global id; state and memory keep the newest write. Address a session elsewhere as `name@machine`.
+
+## Keeping current
+`ops update` fetches the published build and checks its SHA-256; `ops uninstall [--purge]` removes the MCP registration, hooks and autostart. `ops status` shows every session, open ask and peer at once.
 
 ## From source
 Needs [Bun](https://bun.sh).

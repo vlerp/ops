@@ -10,6 +10,8 @@ const env = {
   OPS_DB: join(dir, "ops.db"),
   OPS_ROOT: join(dir, "root"),
   OPS_MACHINE_FILE: join(dir, "machine.json"),
+  OPS_NOTIFY: "0",
+  OPS_NO_SERVE: "1",
 };
 delete (env as any).CLAUDECODE;
 delete (env as any).OPS_TAB;
@@ -189,6 +191,12 @@ test("peers sync over HTTP with the fleet secret", async () => {
     expect(ops(["sync"]).out).toMatch(/peerb: [1-9]\d* rows in/);
     expect(ops(["inbox", "--peek"], "alpha").out).toContain("over the wire");
     expect(runB(["inbox", "--peek"], "peerside")).toContain("back at you");
+    // Incremental: nothing changed, nothing moves; a read on one machine is a read on the other.
+    expect(ops(["sync"]).out).toContain("peerb: 0 rows in, 0 rows taken");
+    runB(["inbox"], "peerside");
+    await Bun.sleep(300);
+    expect(ops(["sync"]).out).toMatch(/peerb: [1-9]\d* rows in/);
+    expect(ops(["inbox", "--peek"], "peerside").out).toBe("inbox empty");
     ops(["peer", "rm", "127.0.0.1:53918"]);
   } finally { srv.kill(); }
 }, 30000);
@@ -244,3 +252,37 @@ test("open inside a host app hands back the line to run in its own tab", () => {
   const plain = Bun.spawnSync(["bun", OPS, "open", "painter", "--in", dir, "--dry-run"], { env: { ...env, TERM_PROGRAM: "iTerm.app" } as any, cwd: dir }).stdout.toString();
   expect(plain).toContain("open: would run");
 });
+
+test("name@machine scopes a message; --as acts as a session", () => {
+  ops(["send", "zed@elsewhere", "note", "-", "not here"], "alpha");
+  ops(["send", "zed", "note", "-", "anywhere"], "alpha");
+  const got = ops(["inbox", "--peek", "--as", "zed"]).out;
+  expect(got).toContain("anywhere");
+  expect(got).not.toContain("not here");
+});
+
+test("hooks deliver arrivals to the session Claude Code runs; stop hook keeps it going", async () => {
+  const p = Bun.spawn(["bun", OPS, "mcp"], { env: { ...env, OPS_TAB: "hooked", CLAUDE_CODE_SESSION_ID: "cs-1" } as any, cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  const r = p.stdout.getReader(); const dec = new TextDecoder(); let buf = "";
+  const call = async (id: number, method: string, params: any = {}) => {
+    p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); p.stdin.flush();
+    for (;;) { const i = buf.indexOf("\n"); if (i >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); return JSON.parse(l); } const { value, done } = await r.read(); if (done) throw new Error("eof"); buf += dec.decode(value); }
+  };
+  try {
+    await call(1, "initialize", { protocolVersion: "2025-06-18" });
+    const bg = (await call(2, "tools/call", { name: "watch", arguments: { background: true } })).result.content[0].text;
+    expect(bg).toContain("watch --as hooked");
+    expect(ops(["hook", "stop"], undefined, JSON.stringify({ session_id: "cs-1" })).out).toBe("");
+    ops(["send", "hooked", "request", "a.md", "look at this"], "alpha");
+    const stop = JSON.parse(ops(["hook", "stop"], undefined, JSON.stringify({ session_id: "cs-1" })).out);
+    expect(stop.decision).toBe("block");
+    expect(stop.reason).toContain("look at this");
+    expect(ops(["hook", "stop"], undefined, JSON.stringify({ session_id: "cs-1" })).out).toBe("");
+    // Unknown Claude session id: the one live ops session in that folder.
+    ops(["send", "hooked", "note", "-", "second"], "alpha");
+    expect(ops(["hook", "prompt"], undefined, JSON.stringify({ session_id: "cs-2", cwd: dir })).out).toContain("second");
+    const st = ops(["status"]).out;
+    expect(st).toContain("hooked");
+    expect(st).toContain("open asks");
+  } finally { p.kill(); }
+}, 30000);
