@@ -37,3 +37,8 @@ if [ "$os" = darwin ] && command -v codesign >/dev/null 2>&1; then codesign --fo
 mv "$tmp/$file" "$DEST/ops"
 echo "ops install: installed $DEST/ops ($("$DEST/ops" version))"
 case ":$PATH:" in *":$DEST:"*) ;; *) echo "ops install: add $DEST to your PATH" ;; esac
+if [ -z "${OPS_NO_MCP:-}" ] && command -v claude >/dev/null 2>&1; then
+  "$DEST/ops" mcp install
+else
+  echo "ops install: next, give Claude Code the ops tools: ops mcp install"
+fi

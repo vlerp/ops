@@ -11,6 +11,8 @@ const env = {
   OPS_ROOT: join(dir, "root"),
   OPS_MACHINE_FILE: join(dir, "machine.json"),
 };
+delete (env as any).CLAUDECODE;
+delete (env as any).OPS_TAB;
 
 function ops(args: string[], tab?: string, stdin?: string) {
   const e: Record<string, string | undefined> = { ...env };
@@ -19,10 +21,11 @@ function ops(args: string[], tab?: string, stdin?: string) {
   return { code: r.exitCode, out: r.stdout.toString().trim(), err: r.stderr.toString().trim() };
 }
 
-test("identity is required", () => {
+test("identity falls back to the folder name", () => {
   const r = ops(["state", "set", "x"]);
-  expect(r.code).toBe(1);
-  expect(r.err).toContain("OPS_TAB");
+  expect(r.code).toBe(0);
+  const name = dir.split(/[\\/]/).pop()!.toLowerCase();
+  expect(r.out).toContain(`state ${name}: x`);
 });
 
 test("state set/get", () => {
@@ -114,3 +117,104 @@ test("start inits a new project, then reports", () => {
   expect(b.out).not.toContain("running init");
   expect(b.out).toContain("task: ship");
 });
+
+test("event and events", () => {
+  expect(ops(["event", "landed", "abc123"], "alpha").out).toMatch(/event #\d+ landed/);
+  expect(ops(["events"]).out).toContain("landed abc123 (alpha)");
+});
+
+test("watch wakes on a message and times out with 2", async () => {
+  const e: any = { ...env, OPS_TAB: "watcher" };
+  const p = Bun.spawn(["bun", OPS, "watch", "--timeout", "20"], { env: e, cwd: dir, stdout: "pipe" });
+  await Bun.sleep(1200);
+  ops(["send", "watcher", "note", "-", "wake up"], "alpha");
+  expect(await p.exited).toBe(0);
+  expect(await new Response(p.stdout).text()).toContain("wake up");
+  ops(["inbox"], "watcher");
+  const t = ops(["watch", "--timeout", "1"], "watcher");
+  expect(t.code).toBe(2);
+}, 30000);
+
+test("up, ps, down run services from ops.json", async () => {
+  const proj = join(dir, "svc");
+  require("node:fs").mkdirSync(proj, { recursive: true });
+  writeFileSync(join(proj, "server.ts"), "Bun.serve({ port: 53917, fetch: () => new Response('ok') }); setInterval(() => {}, 1000);");
+  writeFileSync(join(proj, "ops.json"), JSON.stringify({ slug: "svc", services: [{ name: "web", cmd: `bun server.ts`, port: 53917 }] }));
+  const run = (a: string[]) => { const r = Bun.spawnSync(["bun", OPS, ...a], { env: env as any, cwd: proj }); return r.stdout.toString(); };
+  expect(run(["up"])).toContain("web: started");
+  let up = false;
+  for (let i = 0; i < 40 && !up; i++) { await Bun.sleep(250); up = run(["ps"]).includes("web: up"); }
+  expect(up).toBe(true);
+  expect(run(["up"])).toContain("already up");
+  expect(run(["down"])).toContain("web: stopped");
+  await Bun.sleep(800);
+  expect(run(["ps"])).toContain("web: down");
+}, 30000);
+
+test("open --dry-run writes a launcher with the session name", () => {
+  const r = ops(["open", "reviewer", "--in", dir, "--dry-run", "review the diff"]);
+  expect(r.code).toBe(0);
+  expect(r.out).toContain("open: would run");
+  expect(r.out).toContain("reviewer");
+});
+
+test("sync through a shared folder merges two machines", () => {
+  const shared = join(dir, "fleet");
+  const b = { ...env, OPS_DB: join(dir, "b.db"), OPS_MACHINE_FILE: join(dir, "b.json") } as any;
+  const runB = (a: string[], tab?: string) => Bun.spawnSync(["bun", OPS, ...a], { env: tab ? { ...b, OPS_TAB: tab } : b, cwd: dir }).stdout.toString();
+  runB(["machine", "init", "--name", "bee"]);
+  runB(["send", "alpha", "handoff", "doc.md", "from b"], "remote");
+  runB(["join", shared]);
+  expect(ops(["join", shared]).out).toMatch(/sync: [1-9]\d* rows in/);
+  expect(ops(["inbox", "--peek"], "alpha").out).toContain("from b");
+  expect(runB(["sync"])).toContain("sync:");
+  expect(ops(["sync"]).out).toContain("0 rows in");
+}, 30000);
+
+test("peers sync over HTTP with the fleet secret", async () => {
+  const b = { ...env, OPS_DB: join(dir, "p.db"), OPS_MACHINE_FILE: join(dir, "p.json") } as any;
+  const runB = (a: string[], tab?: string) => Bun.spawnSync(["bun", OPS, ...a], { env: tab ? { ...b, OPS_TAB: tab } : b, cwd: dir }).stdout.toString().trim();
+  runB(["machine", "init", "--name", "peerb"]);
+  const secret = runB(["peer", "secret"]);
+  const srv = Bun.spawn(["bun", OPS, "serve", "--port", "53918", "--host", "127.0.0.1"], { env: b, cwd: dir, stdout: "ignore", stderr: "ignore" });
+  try {
+    runB(["send", "alpha", "note", "-", "over the wire"], "peerside");
+    await Bun.sleep(1200);
+    ops(["peer", "add", "127.0.0.1:53918"]);
+    expect(ops(["sync"]).out).toContain("refused");
+    ops(["peer", "secret", secret]);
+    ops(["send", "peerside", "note", "-", "back at you"], "alpha");
+    expect(ops(["sync"]).out).toMatch(/peerb: [1-9]\d* rows in/);
+    expect(ops(["inbox", "--peek"], "alpha").out).toContain("over the wire");
+    expect(runB(["inbox", "--peek"], "peerside")).toContain("back at you");
+    ops(["peer", "rm", "127.0.0.1:53918"]);
+  } finally { srv.kill(); }
+}, 30000);
+
+test("mcp server speaks JSON-RPC and names sessions uniquely", async () => {
+  const start = () => Bun.spawn(["bun", OPS, "mcp"], { env: env as any, cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+  const a = start(), b = start();
+  const reader = (p: any) => { const r = p.stdout.getReader(); let buf = ""; const dec = new TextDecoder();
+    return async () => { for (;;) { const i = buf.indexOf("\n"); if (i >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); return JSON.parse(l); } const { value, done } = await r.read(); if (done) throw new Error("eof"); buf += dec.decode(value); } }; };
+  const ra = reader(a), rb = reader(b);
+  const call = async (p: any, read: any, id: number, method: string, params: any = {}) => { p.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); p.stdin.flush(); return read(); };
+  try {
+    const init = await call(a, ra, 1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } });
+    expect(init.result.serverInfo.name).toBe("ops");
+    expect(init.result.instructions).toContain("session");
+    await call(b, rb, 1, "initialize", { protocolVersion: "2025-06-18" });
+    const list = await call(a, ra, 2, "tools/list");
+    expect(list.result.tools.map((t: any) => t.name)).toContain("send");
+    const who = (await call(a, ra, 3, "tools/call", { name: "whoami", arguments: {} })).result.content[0].text;
+    const whoB = (await call(b, rb, 3, "tools/call", { name: "whoami", arguments: {} })).result.content[0].text;
+    expect(who).not.toBe(whoB);
+    expect(whoB).toMatch(/-2 /);
+    await call(b, rb, 4, "tools/call", { name: "rename", arguments: { name: "bravo" } });
+    const sent = await call(a, ra, 5, "tools/call", { name: "send", arguments: { to: "bravo", kind: "request", ref: "x.md", body: "please look" } });
+    expect(sent.result.content[0].text).toMatch(/sent #\d+ to bravo/);
+    const w = await call(b, rb, 6, "tools/call", { name: "watch", arguments: { timeout_s: 5 } });
+    expect(w.result.content[0].text).toContain("please look");
+    const bad = await call(a, ra, 7, "tools/call", { name: "send", arguments: { to: "bravo", kind: "nope" } });
+    expect(bad.result.isError).toBe(true);
+  } finally { a.kill(); b.kill(); }
+}, 30000);

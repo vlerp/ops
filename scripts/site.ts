@@ -34,115 +34,122 @@ const PS = "irm https://ops.vlerp.dev/install.ps1 | iex";
 const mb = (n: number) => (n / 1048576).toFixed(1) + " MiB";
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-// One source for the command reference, used by both the page and llms.txt.
+// One source for the reference, used by both the page and llms.txt.
 type Cmd = { usage: string; what: string; example?: string };
+const TOOLS: [string, string][] = [
+  ["context", "what this session should know now: its state, unread messages, its asks, the other sessions"],
+  ["whoami / rename", "this session's name and the other live sessions; pick a clearer name"],
+  ["state_set / state_get", "say what this session is doing; see what the others are doing"],
+  ["send / inbox", "a pointer plus one line to another session; read what came in"],
+  ["watch", "wait until a message, an answer or an event arrives, instead of polling"],
+  ["ask / asks / answer", "questions and approvals for you; only you (or a session named producer) answer"],
+  ["mem_get / mem_set", "shared facts every session reads"],
+  ["event / events", "landings, deploys, gate results"],
+  ["open", "start another Claude Code session in a new terminal tab, with a name and a first prompt"],
+  ["up / ps / down", "start, check and stop the project's services listed in ops.json"],
+  ["model", "run a local model on a prompt file; returns the output path"],
+  ["sync", "sync with the other machines now"],
+];
 const GROUPS: { title: string; cmds: Cmd[] }[] = [
   { title: "Setup", cmds: [
-    { usage: "ops machine init [--name N] [--role pc|mac|laptop]", what: "Records this machine's name, OS, role and a fleet id in ~/.ops/machine.json. Sends nothing anywhere. Rerunning keeps the existing file.", example: "ops machine init --role laptop" },
-    { usage: "ops start <slug>", what: "Opens a project. The first time, runs ops init with defaults. Then points at the handoff file, counts open asks, and shows this tab's task.", example: "ops start my-game" },
-    { usage: "ops init <slug>", what: "Creates the project folder and git repo (branch main), .gitignore, ops.json with the project defaults, a short CLAUDE.md, a SessionStart hook that runs ops context, and an export folder. Idempotent; never overwrites a file that exists.", example: "ops init my-game" },
+    { usage: "ops mcp install [--scope user|project]", what: "Registers ops as an MCP server with Claude Code (runs claude mcp add). The installers do this for you when claude is on the PATH.", example: "ops mcp install" },
+    { usage: "ops machine init [--name N] [--role pc|mac|laptop]", what: "Records this machine's name, OS, role and projects folder in ~/.ops/machine.json. Rerunning keeps the file.", example: "ops machine init --role laptop" },
+    { usage: "ops init <slug> / ops start <slug>", what: "Creates a project with defaults: folder, git repo, .gitignore, ops.json, a CLAUDE.md that tells Claude how to coordinate, and a SessionStart hook that runs ops context. Never overwrites a file. start runs init the first time, then shows the handoff, open asks and task.", example: "ops start tram-game" },
   ]},
-  { title: "State", cmds: [
-    { usage: 'ops state set "<task>" [--blocked-on X] [--area A]', what: "Says what this tab is doing. Each tab writes only its own row.", example: 'ops state set "fix tram pathing" --blocked-on "review"' },
-    { usage: "ops state get [tab | --all]", what: "Shows this tab's state, another tab's, or every tab's.", example: "ops state get --all" },
+  { title: "Sessions", cmds: [
+    { usage: 'ops state set "<task>" [--blocked-on X]  /  ops state get [name | --all]', what: "What a session is doing, or what all of them are doing.", example: "ops state get --all" },
+    { usage: "ops send <session> <handoff|request|verdict|note> <ref | -> [body]", what: "A short message to another session. ref is a pointer: a file, a commit, a URL. Pointers, not logs.", example: 'ops send reviewer request shots/tram.png "gate passed"' },
+    { usage: "ops inbox [--since ID] [--peek]", what: "Unread messages; marks them read unless --peek." },
+    { usage: "ops watch [--timeout S] [--events]", what: "Blocks until a message, an answer to one of my asks, or (with --events) an event arrives. Exits 2 on timeout." },
+    { usage: 'ops open <name> [--project slug | --in dir] ["first prompt"]', what: "Opens a new terminal running claude as session <name>: a Windows Terminal tab, a Terminal or iTerm window, a tmux window, or your Linux terminal. --dry-run shows what it would run.", example: 'ops open reviewer "review the tram fix"' },
+    { usage: "ops context", what: "Everything a session needs, in at most 150 lines. The SessionStart hook and the context tool run it." },
   ]},
-  { title: "Messages", cmds: [
-    { usage: "ops send <tab> <kind> <ref | -> [body]", what: "Sends a short message to another tab. Kind is handoff, request, verdict or note. ref is a pointer (a file path, a commit, a URL); use - for none. Pointers, not logs or diffs.", example: "ops send producer request shots/tram.png \"gate passed\"" },
-    { usage: "ops inbox [--since ID] [--peek]", what: "Prints unread messages and marks them read. --since ID returns everything after an id; --peek leaves them unread.", example: "ops inbox" },
+  { title: "You", cmds: [
+    { usage: "ops asks [--all]  /  ops answer <id> \"<answer>\"", what: "The questions sessions have filed for you, and how you answer them. This is the one command you type.", example: "ops answer 1 yes" },
+    { usage: 'ops ask "<question>"', what: "File a question (sessions do this through the ask tool)." },
   ]},
-  { title: "Asks (questions for the user)", cmds: [
-    { usage: 'ops ask "<question>"', what: "Files a question only the user answers. Approvals never travel as messages between tabs.", example: 'ops ask "merge to main?"' },
-    { usage: "ops asks [--all]", what: "Lists open asks (or all of them, with answers).", example: "ops asks" },
-    { usage: 'ops answer <id> "<answer>"', what: "Closes an ask. Only the user (no OPS_TAB set) or the producer tab may answer.", example: "ops answer 3 yes" },
+  { title: "Shared", cmds: [
+    { usage: "ops mem get [key]  /  ops mem set <key> <value>", what: "Shared facts every session reads. The value can come from stdin.", example: "ops mem set router.port 5170" },
+    { usage: "ops event <kind> [ref]  /  ops events [--since ID]", what: "A shared feed of what happened.", example: "ops event landed tram-fix" },
   ]},
-  { title: "Memory", cmds: [
-    { usage: "ops mem set <key> <value>", what: "Stores a shared fact every tab can read. The value can also come from stdin.", example: "ops mem set router.port 5170" },
-    { usage: "ops mem get [key]", what: "Prints one value, or every key when no key is given.", example: "ops mem get router.port" },
+  { title: "Projects", cmds: [
+    { usage: "ops up [slug] [--only name]  /  ops ps  /  ops down", what: 'Starts the services in ops.json ("services": [{"name", "cmd", "cwd", "port"}]) in the background, logs to ~/.ops/logs, and stops only what it started.', example: "ops up" },
+    { usage: "ops model <name> <prompt-file>", what: "Sends the prompt to an OpenAI-compatible endpoint (OPS_MODEL_URL, or mem model.url, default a local Ollama) and prints the path of the output file." },
   ]},
-  { title: "Session", cmds: [
-    { usage: "ops context", what: "What a new session needs, in at most 150 lines: handoff file, this tab's state, unread messages, its asks and their answers, and what other tabs are doing. ops init wires it to Claude Code's SessionStart hook.", example: "ops context" },
-    { usage: "ops version / ops help", what: "Version and a one-screen summary." },
+  { title: "Machines", cmds: [
+    { usage: "ops serve [--port 5299] [--host H]", what: "Serves this machine's store to its peers and pulls from them every 5 seconds. Every request needs the fleet secret." },
+    { usage: "ops peer add <host[:port]>  /  ops peer list | rm  /  ops peer secret [value]", what: "Names the other machines. All machines in a fleet share one secret: print it on one, set it on the others.", example: "ops peer add asimov.local" },
+    { usage: "ops sync  /  ops join <shared-folder>", what: "Syncs once with the peers, or through a folder every machine can reach (a synced drive) when they cannot reach each other directly." },
   ]},
 ];
-const PLANNED: [string, string][] = [
-  ["ops watch", "block until something new arrives for this tab, then exit, so a session wakes without polling"],
-  ["ops event / ops events", "a shared feed of landings and gate results (PASS / FAIL)"],
-  ["ops up", "start a project's local services (router, tunnel, status) outside any terminal manager"],
-  ["ops model <name> <prompt-file>", "run a local model and print the path of its output"],
-  ["ops join", "register the machine in a shared fleet and sync the store between machines"],
-];
 
-// A real session, three tabs on one machine; timestamps and local paths trimmed.
-const SESSION = `# tab "lander"   (OPS_TAB=lander)
-$ ops state set "land the tram fix" --blocked-on "producer verdict"
-state lander: land the tram fix (blocked on producer verdict)
-$ ops send producer request review/tram-fix.png "gate passed; please rule"
-sent #1 to producer
-
-# tab "producer"   (OPS_TAB=producer)
-$ ops inbox
-#1 lander request review/tram-fix.png: gate passed; please rule
-$ ops send lander verdict - PASS
-sent #2 to lander
-
-# tab "lander"
-$ ops ask "merge the tram fix to main?"
-ask #1 open
-
-# you, in any terminal (no OPS_TAB)
-$ ops asks
-#1 [open] lander: merge the tram fix to main?
-$ ops answer 1 yes
-ask #1 closed
-
-# tab "lander", after /clear: the SessionStart hook prints
-$ ops context
-# ops context: lander
-state: lander: land the tram fix [blocked on producer verdict]
-## inbox (1 unread; ops inbox marks them read)
-#2 producer verdict: PASS
-## my asks (0 open)
-#1 [closed] merge the tram fix to main? => yes`;
+// A real run of two sessions through the MCP server, in a scratch store. Names are examples.
+const DEMO = `[session 1] whoami()
+  you are tram-game (cwd ~/projects/tram-game)
+  other session: tram-game-2 in ~/projects/tram-game
+[session 2] whoami()
+  you are tram-game-2 (cwd ~/projects/tram-game)
+  other session: tram-game in ~/projects/tram-game
+[session 2] rename(name: "reviewer")
+  you are now reviewer
+[session 1] state_set(task: "fix tram pathing", blocked_on: "review")
+  state tram-game: fix tram pathing (blocked on review)
+[session 1] send(to: "reviewer", kind: "request", ref: "shots/tram.png", body: "gate passed; please rule")
+  sent #1 to reviewer
+[reviewer] inbox()
+  #1 tram-game request shots/tram.png: gate passed; please rule
+[reviewer] send(to: "tram-game", kind: "verdict", body: "PASS")
+  sent #2 to tram-game
+[session 1] watch(timeout_s: 60)
+  message #2 reviewer verdict: PASS
+[session 1] ask(question: "merge the tram fix to main?")
+  ask #1 open
+[you, in any terminal] $ ops asks
+  #1 [open] tram-game: merge the tram fix to main?
+[you] $ ops answer 1 yes
+  ask #1 closed
+[session 1] watch(timeout_s: 60)
+  answer #1 merge the tram fix to main? => yes
+[session 1] event(kind: "landed", ref: "tram-fix")
+  event #1 landed`;
 
 const llms = `# ops
 
-> ops is a small command-line tool that lets several Claude Code sessions (one per terminal tab) coordinate through one local SQLite store per machine: each tab's state, short messages between tabs, questions for the user, and shared memory. Version ${version}.
+> ops lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools, so it works wherever Claude Code runs: any terminal, tmux, an IDE, or a terminal manager. You do not type ops commands, except to answer questions. Version ${version}.
 
 ## Install (no clone needed)
 - macOS / Linux: ${SH}
-  Installs to ~/.local/bin/ops after checking the SHA-256 against https://ops.vlerp.dev/SHA256SUMS.
 - Windows (PowerShell): ${PS}
-  Installs to ~\\.local\\bin\\ops.exe and adds that folder to the user PATH.
-- Binaries: https://ops.vlerp.dev/dl/<file>, where <file> is one of: ${Object.keys(manifest).join(", ")}.
+The installer checks the SHA-256 against https://ops.vlerp.dev/SHA256SUMS, installs ops to ~/.local/bin, and runs ops mcp install when claude is on the PATH, so every new Claude Code session gets the ops tools. Set OPS_NO_MCP=1 to skip that.
+Binaries: https://ops.vlerp.dev/dl/<file>, where <file> is one of: ${Object.keys(manifest).join(", ")}.
 
-## First steps on a machine
-1. ops machine init     records this machine's identity locally.
-2. ops start <slug>      opens a project, creating its defaults the first time without asking anything.
-3. In each terminal tab: set OPS_TAB to the tab's name, then run claude in the project folder. The SessionStart hook runs ops context.
+## How sessions are named
+Each Claude Code session starts its own ops MCP server. It takes the project folder's name (tram-game), or tram-game-2 when another live session has it, or OPS_TAB when set. A session can rename itself. Other sessions send to that name.
 
-## How tabs are created
-ops does not open terminals or start Claude Code sessions. You open each tab yourself (any terminal), set OPS_TAB, and run claude. ops is the shared store those sessions read and write.
-
-## Environment
-- OPS_TAB: this tab's name. Commands that act as "me" require it. Leave it unset when acting as the user.
-- OPS_DB: store path (default ~/.ops/ops.db). SQLite, WAL mode, busy timeout: many tabs can use it at once.
-- OPS_ROOT: where projects live (default ~/bitbased).
-
-## Commands
-${GROUPS.map((g) => `### ${g.title}\n` + g.cmds.map((c) => `- ${c.usage}\n  ${c.what}${c.example ? `\n  e.g. ${c.example}` : ""}`).join("\n")).join("\n\n")}
+## MCP tools (what Claude calls)
+${TOOLS.map(([t, w]) => `- ${t}: ${w}`).join("\n")}
 
 ## In practice
 \`\`\`
-${SESSION}
+${DEMO}
 \`\`\`
 
-## Rules
-- A tab writes only its own state row and its own messages.
-- Messages carry pointers, not logs or diffs.
-- Anything that needs the user goes to ops ask; approvals never travel as messages.
+## Several machines
+Each machine keeps its own SQLite store (WAL, busy timeout), which many local sessions read and write at once. Stores are never shared over a network drive. Machines replicate instead: run ops serve on each, ops peer add the others, and give them one fleet secret. Messages, asks and events carry a global id, so merging is a union with no conflicts. State and memory keys keep the newest write. A closed ask stays closed.
 
-## Not built yet
-${PLANNED.map(([c, w]) => `- ${c}: ${w}`).join("\n")}
+## CLI
+${GROUPS.map((g) => `### ${g.title}\n` + g.cmds.map((c) => `- ${c.usage}\n  ${c.what}${c.example ? `\n  e.g. ${c.example}` : ""}`).join("\n")).join("\n\n")}
+
+## Environment
+- OPS_TAB: a session name to use instead of the folder name.
+- OPS_DB: store path (default ~/.ops/ops.db).
+- OPS_ROOT: projects folder (default ~/projects, or root in machine.json).
+- OPS_MODEL_URL: endpoint for ops model.
+
+## Rules
+- A session writes only its own state and its own messages.
+- Messages carry pointers, not logs or diffs.
+- Anything that needs you goes to ask; approvals never travel as messages.
 `;
 writeFileSync(join(pub, "llms.txt"), llms);
 
@@ -150,8 +157,9 @@ const cmdHtml = GROUPS.map((g) => `<h3>${esc(g.title)}</h3>
 <dl>
 ${g.cmds.map((c) => `<dt><code>${esc(c.usage)}</code></dt><dd>${esc(c.what)}${c.example ? `<pre class="ex">$ ${esc(c.example)}</pre>` : ""}</dd>`).join("\n")}
 </dl>`).join("\n");
-const sessionHtml = esc(SESSION).split("\n").map((l) =>
-  l.startsWith("# tab") || l.startsWith("# you") ? `<span class="cm">${l}</span>` : l.startsWith("$ ") ? `<span class="cmd">${l}</span>` : l).join("\n");
+const toolsHtml = TOOLS.map(([t, w]) => `<tr><td><code>${esc(t)}</code></td><td>${esc(w)}</td></tr>`).join("\n");
+const demoHtml = esc(DEMO).split("\n").map((l) =>
+  l.startsWith("[") ? `<span class="cmd">${l.replace(/^(\[[^\]]+\])/, '<span class="cm">$1</span>')}</span>` : l).join("\n");
 const rows = Object.entries(manifest).map(([f, e]) => `<tr><td><code>${f}</code></td><td>${mb(e.size)}</td><td><code class="hash">${e.sha256}</code></td></tr>`).join("\n");
 
 const html = `<!DOCTYPE html>
@@ -160,7 +168,7 @@ const html = `<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ops</title>
-<meta name="description" content="ops: coordination for Claude Code sessions through one local store per machine.">
+<meta name="description" content="ops: lets Claude Code sessions work together, on one machine or several.">
 <style>
 :root { --bg:#fbfaf7; --fg:#1d1c1a; --muted:#6b6862; --line:#e4e1da; --code:#f1eee7; --accent:#b4532a; }
 @media (prefers-color-scheme: dark) { :root { --bg:#151413; --fg:#ecebe8; --muted:#a29f99; --line:#2c2a27; --code:#1f1e1c; --accent:#e08a5e; } }
@@ -186,6 +194,7 @@ dt code { background: var(--code); padding: 2px 6px; border-radius: 4px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 td, th { text-align: left; padding: 8px 10px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; }
+td:first-child { white-space: nowrap; }
 .hash { word-break: break-all; font-size: 12px; color: var(--muted); }
 ul { padding-left: 20px; } li { margin: 4px 0; }
 .note { border-left: 3px solid var(--accent); padding: 2px 0 2px 14px; }
@@ -195,49 +204,63 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <body>
 <main>
 <h1>ops<span>.</span></h1>
-<p class="lede">One local store per machine so several Claude Code sessions, one per terminal tab, can share state, short messages, questions for the user and memory, without talking to each other in prose.</p>
-<nav><a href="#install">Install</a><a href="#practice">In practice</a><a href="#commands">Commands</a><a href="#tabs">Tabs</a><a href="#next">Not built yet</a><a href="#downloads">Downloads</a></nav>
+<p class="lede">Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and new sessions on demand.</p>
+<nav><a href="#install">Install</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a></nav>
 
 <h2 id="install">Install</h2>
 <div class="label">macOS and Linux</div>
 <pre>${esc(SH)}</pre>
 <div class="label">Windows (PowerShell)</div>
 <pre>${esc(PS)}</pre>
-<p class="label">Each installer picks the binary for your system, checks its SHA-256 against the table below, and puts <code>ops</code> in <code>~/.local/bin</code>. Nothing to clone.</p>
+<p class="label">The installer checks the binary's SHA-256 against the table below, puts <code>ops</code> in <code>~/.local/bin</code>, and runs <code>ops mcp install</code> when <code>claude</code> is on your PATH. That's all the setup. Every Claude Code session you start from then on has the ops tools.</p>
 
-<h2>Start</h2>
-<pre>ops machine init
-ops start &lt;slug&gt;</pre>
-<p>Then, in each terminal tab: set <code>OPS_TAB</code> to the tab's name and run <code>claude</code> in the project folder. The SessionStart hook that <code>ops init</code> wrote runs <code>ops context</code>, so the session starts knowing its task, its messages and the answers to its questions.</p>
+<h2 id="how">How it works</h2>
+<p class="note">You don't type ops commands. Claude does, through MCP tools. ops doesn't care where Claude Code runs: plain terminal windows, tmux, an IDE, or a terminal manager. If a Claude Code session is running, it's part of ops.</p>
+<ul>
+<li>Each session gets a name from its project folder: <code>tram-game</code>, then <code>tram-game-2</code> for the next one there. A session can rename itself (<code>reviewer</code>), and others send to that name.</li>
+<li>The tool instructions tell Claude when to use them: report its task when starting, send pointers instead of logs, <code>watch</code> instead of polling, and send anything that needs you to <code>ask</code>.</li>
+<li>You answer from any terminal with <code>ops asks</code> and <code>ops answer</code>. The session waiting on that answer wakes up.</li>
+<li>Need another session? Claude calls <code>open</code>: a new terminal tab running <code>claude</code>, already named, with its first prompt.</li>
+</ul>
 
 <h2 id="practice">In practice</h2>
-<p>Three tabs on one machine: a lander that tests and merges, a producer that reviews, and you. Real output, with timestamps trimmed.</p>
-<pre class="session">${sessionHtml}</pre>
-<p>Nobody pasted a log into another session. The lander pointed at a screenshot, the producer answered with one word, the merge question went to you, and after <code>/clear</code> the lander picked up from the store instead of the transcript.</p>
+<p>Two Claude Code sessions in the same project, as Claude sees them, plus you answering one question. This is a real run against a scratch store; the names are examples.</p>
+<pre class="session">${demoHtml}</pre>
+<p>No logs pasted between sessions. The first session pointed at a screenshot and waited without polling. The reviewer answered in one word. The merge question went to you, and your answer woke the waiting session.</p>
 
-<h2 id="commands">Commands</h2>
+<h2 id="tools">MCP tools</h2>
+<table>
+${toolsHtml}
+</table>
+
+<h2 id="machines">Several machines</h2>
+<p>Each machine keeps its own SQLite store in WAL mode with a busy timeout, which lets every session on that machine read and write at once. ops never puts a store on a network drive, because SQLite locking breaks there. Machines copy rows to each other instead:</p>
+<pre>ops serve                     # on each machine; listens on :5299
+ops peer add asimov.local     # name the other machines
+ops peer secret               # print on one machine, set on the others: ops peer secret &lt;value&gt;</pre>
+<ul>
+<li>Messages, asks and events each carry a global id, so merging two stores means taking the union. Nothing conflicts. A message sent on one machine reaches a session on another within seconds, and <code>watch</code> wakes for it.</li>
+<li>Session state and memory keys keep the newest write. A closed ask stays closed.</li>
+<li>Machines that can't reach each other directly can sync through a shared folder with <code>ops join &lt;folder&gt;</code>.</li>
+</ul>
+
+<h2 id="cli">CLI</h2>
+<p class="label">The same operations as the tools, for scripts and for answering asks.</p>
 ${cmdHtml}
 
 <h3>Environment</h3>
 <dl>
-<dt><code>OPS_TAB</code></dt><dd>This tab's name. Commands that act as "me" need it; leave it unset to act as the user.</dd>
-<dt><code>OPS_DB</code></dt><dd>Store path, default <code>~/.ops/ops.db</code>. SQLite in WAL mode with a busy timeout, so many tabs can write at once. No server.</dd>
-<dt><code>OPS_ROOT</code></dt><dd>Where projects live, default <code>~/bitbased</code>.</dd>
+<dt><code>OPS_TAB</code></dt><dd>A session name to use instead of the folder name.</dd>
+<dt><code>OPS_DB</code></dt><dd>Store path, default <code>~/.ops/ops.db</code>.</dd>
+<dt><code>OPS_ROOT</code></dt><dd>Projects folder, default <code>~/projects</code> or the root in machine.json.</dd>
+<dt><code>OPS_MODEL_URL</code></dt><dd>Endpoint for <code>ops model</code>.</dd>
 </dl>
 
-<h3>Rules it enforces</h3>
+<h3>Rules</h3>
 <ul>
-<li>A tab writes only its own state row and its own messages.</li>
+<li>A session writes only its own state and its own messages.</li>
 <li>Messages carry pointers, not logs or diffs.</li>
-<li>Anything that needs the user goes to <code>ops ask</code>; approvals never travel as messages.</li>
-</ul>
-
-<h2 id="tabs">Can it open tabs?</h2>
-<p class="note">No. ops does not open terminals or start Claude Code sessions, and it does not drive any terminal manager. You open each tab yourself, in whatever terminal you use, set <code>OPS_TAB</code>, and run <code>claude</code>. ops is the shared store those sessions read and write.</p>
-
-<h2 id="next">Not built yet</h2>
-<ul>
-${PLANNED.map(([c, w]) => `<li><code>${esc(c)}</code>: ${esc(w)}.</li>`).join("\n")}
+<li>Anything that needs you goes to <code>ask</code>; approvals never travel as messages.</li>
 </ul>
 
 <h2 id="downloads">Downloads &middot; v${version}</h2>

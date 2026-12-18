@@ -1,6 +1,6 @@
 # ops
 
-A small command-line tool that lets several Claude Code sessions, one per terminal tab, coordinate through one local SQLite store per machine: each tab's state, short messages between tabs, questions for the user, and shared memory.
+Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and starting new sessions. Claude uses it through MCP tools (`ops mcp`), so it works wherever Claude Code runs: any terminal, tmux, an IDE or a terminal manager. You only type `ops asks` / `ops answer`.
 
 Install, the full command reference and a worked example: https://ops.vlerp.dev (for agents: https://ops.vlerp.dev/llms.txt).
 
@@ -8,7 +8,10 @@ Install, the full command reference and a worked example: https://ops.vlerp.dev 
 - macOS / Linux: `curl -fsSL https://ops.vlerp.dev/install.sh | sh`
 - Windows (PowerShell): `irm https://ops.vlerp.dev/install.ps1 | iex`
 
-Each installer checks the binary's SHA-256 against `SHA256SUMS` and installs to `~/.local/bin`.
+Each installer checks the binary's SHA-256 against `SHA256SUMS`, installs to `~/.local/bin`, and registers the MCP server with `ops mcp install` when `claude` is on the PATH (`OPS_NO_MCP=1` skips that).
+
+## Several machines
+One SQLite store per machine (WAL, busy timeout). Machines replicate rows over HTTP: `ops serve` on each, `ops peer add <host>`, one shared `ops peer secret`. Messages, asks and events merge by global id; state and memory keep the newest write.
 
 ## From source
 Needs [Bun](https://bun.sh).
@@ -19,7 +22,7 @@ bun run build           # single-file binaries + SHA256SUMS into dist/
 ```
 
 ## Layout
-- `src/ops.ts`: the CLI. Store at `~/.ops/ops.db` (override with `OPS_DB`), SQLite in WAL mode with a busy timeout. Tab identity from `OPS_TAB`.
+- `src/ops.ts`: the CLI. Store at `~/.ops/ops.db` (override with `OPS_DB`), SQLite in WAL mode with a busy timeout. `ops mcp` is the stdio MCP server; each session is named after its folder (or `OPS_TAB`).
 - `test/`: tests (`bun test`).
 - `scripts/build.ts`: cross-compiled binaries for windows-x64, darwin-arm64, darwin-x64, linux-x64.
 - `scripts/site.ts`, `sites/ops-site/`: the ops.vlerp.dev Worker (page, llms.txt, installers, binaries).

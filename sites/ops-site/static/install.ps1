@@ -26,6 +26,8 @@ try {
     Write-Host "ops install: added $dest to your user PATH (open a new terminal)"
   }
   Write-Host ("ops install: installed " + (Join-Path $dest 'ops.exe') + " (" + (& (Join-Path $dest 'ops.exe') version) + ")")
+  if (-not $env:OPS_NO_MCP -and (Get-Command claude -ErrorAction SilentlyContinue)) { & (Join-Path $dest 'ops.exe') mcp install }
+  else { Write-Host 'ops install: next, give Claude Code the ops tools: ops mcp install' }
 } finally {
   Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
