@@ -51,6 +51,13 @@ const TOOLS: [string, string][] = [
   ["up / ps / down", "start, check and stop the project's services listed in ops.json"],
   ["model", "run a local model on a prompt file; returns the output path"],
   ["sync", "sync with the other machines now"],
+  ["find_symbol", "where a function, class, method, type or constant is defined: file and line range, whether it is exported, how many files use it"],
+  ["who_calls", "every call site of a function or Owner.method, grouped by file, with the calling function and how the file imports it"],
+  ["explain_module", "a file's summary, exports, top-level definitions with line ranges, imports and importers; or a folder's files with one-line summaries"],
+  ["search_concept", "code by what it does, in plain words (a local embedding model if you run one, else names and header comments)"],
+  ["recent_changes", "recent commits touching a file or folder, with the changed line ranges"],
+  ["grep", "ripgrep over the project, respecting .gitignore, grouped per file and capped"],
+  ["files", "the project's files grouped by folder, instead of find or ls -R"],
 ];
 const GROUPS: { title: string; cmds: Cmd[] }[] = [
   { title: "Setup", cmds: [
@@ -81,6 +88,12 @@ const GROUPS: { title: string; cmds: Cmd[] }[] = [
   { title: "Projects", cmds: [
     { usage: "ops up [slug] [--only name]  /  ops ps  /  ops down", what: 'Starts the services in ops.json ("services": [{"name", "cmd", "cwd", "port"}]) in the background, logs to ~/.ops/logs, and stops only what it started.', example: "ops up" },
     { usage: "ops model <name> <prompt-file>", what: "Sends the prompt to an OpenAI-compatible endpoint (OPS_MODEL_URL, or mem model.url, default a local Ollama) and prints the path of the output file." },
+  ]},
+  { title: "Code", cmds: [
+    { usage: "ops code find <name> [--kind K]  /  ops code calls <name | Owner.method>", what: "Definitions and call sites from the index, as file:line ranges. --scope worktree (default), repo (every worktree of the repo) or all (every indexed repo).", example: "ops code calls Calc.total" },
+    { usage: "ops code explain <file | folder>  /  ops code search \"<concept>\"  /  ops code changes <path>", what: "A module's outline and importers; code found by meaning; recent commits with changed line ranges." },
+    { usage: "ops code grep <pattern> [path] [--glob G] [-F] [-i] [-C N]  /  ops code files [glob]", what: "ripgrep (the one on the PATH, or the copy inside Claude Code, else git grep) with output grouped per file and capped; file lists grouped by folder." },
+    { usage: "ops code index [--changed] [--embed]  /  ops code hooks install | uninstall | status  /  ops code status | gc", what: "Queries keep the index current on their own. hooks install adds git hooks that reindex in the background after a commit, merge, rebase or branch switch, chaining any hook already there. gc drops worktrees that are gone." },
   ]},
   { title: "Machines", cmds: [
     { usage: "ops serve [--port 5299] [--host H]  /  ops serve install | uninstall", what: "Serves this machine's store to its peers and pulls from them every 5 seconds. Requests are signed with the fleet secret and bodies are encrypted with it, and only rows changed since the last sync travel. A session starts serve by itself when peers exist; serve install makes it start at login instead." },
@@ -125,7 +138,7 @@ const DEMO = `[session 1] whoami()
 
 const llms = `# ops
 
-> ops lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for the user, shared memory, and starting new sessions. Claude uses it through MCP tools, so it works wherever Claude Code runs: terminal managers, agent apps, tmux, an IDE, or plain terminal windows. ops needs no integration with any of them. The user never types ops commands; they talk to Claude. Version ${version}.
+> ops lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for the user, shared memory, and starting new sessions. It also gives Claude a code index and compact search, so it reads line ranges instead of whole files. Claude uses it through MCP tools, so it works wherever Claude Code runs: terminal managers, agent apps, tmux, an IDE, or plain terminal windows. ops needs no integration with any of them. The user never types ops commands; they talk to Claude. Version ${version}.
 
 ## If a user asked you to set up ops
 1. Run the install line for this OS (below). It installs ops, registers the ops MCP server for every Claude Code session, and adds two hooks: one shows open asks to whichever session the user types in, one keeps a session going when a message or answer arrives for it.
@@ -159,6 +172,9 @@ ${TOOLS.map(([t, w]) => `- ${t}: ${w}`).join("\n")}
 ${DEMO}
 \`\`\`
 
+## Finding your way around code
+The ops tools include a code index, so Claude spends its context on the lines that matter instead of whole files and directory listings. find_symbol, who_calls and explain_module answer from an index of every git worktree Claude works in: TypeScript and JavaScript definitions, calls and imports (parsed with tree-sitter, built into the binary) and Markdown headings, at the committed HEAD. Files are keyed by content hash, so worktrees of one repo share the work. grep and files cover every other language and uncommitted edits. Each answer is file:line ranges capped at about 6 KB; Claude then reads only those ranges. The index lives in ~/.ops/code.db, one per machine, and is not synced. search_concept uses embeddings when an Ollama-compatible server has the embedding model (OPS_EMBED_URL, OPS_EMBED_MODEL), and matches names and header comments otherwise.
+
 ## Several machines
 Each machine keeps its own SQLite store (WAL, busy timeout), which many local sessions read and write at once. Stores are never shared over a network drive. Machines replicate instead: ops peer add the others and give them one fleet secret; sessions start ops serve by themselves (or ops serve install). Requests are signed and bodies encrypted with the secret, and each sync sends only rows changed since the last one. Address a session on another machine as name@machine. Messages, asks and events carry a global id, so merging is a union with no conflicts. State and memory keys keep the newest write. A closed ask stays closed.
 
@@ -170,6 +186,10 @@ ${GROUPS.map((g) => `### ${g.title}\n` + g.cmds.map((c) => `- ${c.usage}\n  ${c.
 - OPS_DB: store path (default ~/.ops/ops.db).
 - OPS_ROOT: projects folder (default ~/projects, or root in machine.json).
 - OPS_MODEL_URL: endpoint for ops model.
+- OPS_CODE_DB: code index path (default ~/.ops/code.db).
+- OPS_EMBED_URL / OPS_EMBED_MODEL: embedding server for search_concept (default http://127.0.0.1:11434, qwen3-embedding:0.6b); OPS_EMBED=0 turns embeddings off.
+- OPS_SUM_MODEL: a local chat model that writes one-line file summaries during ops code index --embed (off by default).
+- OPS_CODE_HOOK=0: the git hooks skip reindexing.
 - OPS_NOTIFY=0: no desktop notifications for new asks (or notify: "off" in machine.json; notifyUrl there posts them to a webhook).
 
 ## Rules
@@ -230,8 +250,8 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <body>
 <main>
 <h1>ops<span>.</span></h1>
-<p class="lede">Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and new sessions on demand.</p>
-<nav><a href="#install">Get started</a><a href="#where">Where it runs</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a></nav>
+<p class="lede">Lets the Claude Code sessions on your machines work together: what each one is doing, short messages between them, questions for you, shared memory, and new sessions on demand. Plus a code index so Claude reads the lines it needs, not whole files.</p>
+<nav><a href="#install">Get started</a><a href="#where">Where it runs</a><a href="#how">How it works</a><a href="#practice">In practice</a><a href="#code">Code</a><a href="#tools">Tools</a><a href="#machines">Several machines</a><a href="#cli">CLI</a><a href="#downloads">Downloads</a></nav>
 
 <h2 id="install">Get started</h2>
 <p>Install Claude Code, then tell Claude:</p>
@@ -265,6 +285,27 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; }
 <pre class="session">${demoHtml}</pre>
 <p>No logs pasted between sessions. The first session pointed at a screenshot and waited without polling. The reviewer answered in one word. The merge question reached you in the session you happened to be typing in, and your plain-words answer woke the waiting session.</p>
 
+<h2 id="code">Code</h2>
+<p>Most of a session's context goes to finding code: listing folders, grepping, reading whole files to find one function. The ops tools answer those questions directly, in file:line ranges, and Claude reads only those lines.</p>
+<pre class="session"><span class="cmd"><span class="cm">[claude]</span> find_symbol(name: "total")</span>
+  src/math.ts:6-6  method Calc.total (exported)  refs in 2 files — math helpers
+<span class="cmd"><span class="cm">[claude]</span> who_calls(symbol: "add")</span>
+  defined: src/math.ts:2
+  2 call sites in 2 files (worktree scope; name match, no types)
+  src/main.ts [import ./math]: run@3
+  src/math.ts [local def]: Calc.total@6
+<span class="cmd"><span class="cm">[claude]</span> grep(pattern: "needle", glob: "*.ts")</span>
+  1 matches in 1 files
+  src/wip.ts
+    2: const needle = 1;</pre>
+<ul>
+<li>The index covers every git worktree Claude works in: TypeScript and JavaScript definitions, calls and imports, parsed with tree-sitter built into ops, plus Markdown headings. It follows the committed HEAD and refreshes itself on each query. <code>ops code hooks install</code> also refreshes it in the background after commits, merges and branch switches.</li>
+<li>Files are keyed by content hash, so several worktrees of one repo share the work. <code>--scope repo</code> searches all of them at once.</li>
+<li><code>grep</code> and <code>files</code> cover every other language and uncommitted edits. They use ripgrep: the one on your PATH, or the copy that comes with Claude Code.</li>
+<li><code>search_concept</code> finds code by meaning when a local embedding model is running (any Ollama-compatible server), and falls back to names and header comments.</li>
+<li>Answers are capped at about 6 KB. The index stays on the machine in <code>~/.ops/code.db</code>.</li>
+</ul>
+
 <h2 id="tools">MCP tools</h2>
 <table>
 ${toolsHtml}
@@ -292,6 +333,10 @@ ${cmdHtml}
 <dt><code>OPS_DB</code></dt><dd>Store path, default <code>~/.ops/ops.db</code>.</dd>
 <dt><code>OPS_ROOT</code></dt><dd>Projects folder, default <code>~/projects</code> or the root in machine.json.</dd>
 <dt><code>OPS_MODEL_URL</code></dt><dd>Endpoint for <code>ops model</code>.</dd>
+<dt><code>OPS_CODE_DB</code></dt><dd>Code index path, default <code>~/.ops/code.db</code>.</dd>
+<dt><code>OPS_EMBED_URL</code>, <code>OPS_EMBED_MODEL</code>, <code>OPS_EMBED=0</code></dt><dd>Embedding server and model for <code>search_concept</code> (default a local Ollama with qwen3-embedding:0.6b); <code>OPS_EMBED=0</code> turns embeddings off.</dd>
+<dt><code>OPS_SUM_MODEL</code></dt><dd>A local chat model that writes one-line file summaries during <code>ops code index --embed</code>. Off by default.</dd>
+<dt><code>OPS_CODE_HOOK=0</code></dt><dd>The git hooks skip reindexing.</dd>
 <dt><code>OPS_NOTIFY=0</code></dt><dd>No desktop notifications for new asks.</dd>
 </dl>
 

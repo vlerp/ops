@@ -13,6 +13,9 @@ Each installer checks the binary's SHA-256 against `SHA256SUMS`, installs to `~/
 ## Several machines
 One SQLite store per machine (WAL, busy timeout). Machines replicate rows over HTTP: `ops peer add <host>` and one shared `ops peer secret`; sessions start `ops serve` themselves (or `ops serve install` for login autostart). Requests are HMAC-signed, bodies AES-GCM encrypted with the secret, and each sync sends only rows changed since the last. Messages, asks and events merge by global id; state and memory keep the newest write. Address a session elsewhere as `name@machine`.
 
+## Code
+The MCP server also gives Claude a code index, so it reads line ranges instead of whole files: `find_symbol`, `who_calls`, `explain_module`, `search_concept`, `recent_changes`, `grep` and `files` (CLI: `ops code ...`). It indexes TypeScript, JavaScript and Markdown at each worktree's committed HEAD, keyed by content hash. Queries refresh it on their own; `ops code hooks install` also refreshes it in the background after commits, merges and branch switches. `grep` uses ripgrep from the PATH or the copy that comes with Claude Code, falling back to git grep. `search_concept` uses a local Ollama-compatible embedding model when one is running (`OPS_EMBED_URL`, `OPS_EMBED_MODEL`), and matches names and header comments otherwise.
+
 ## Keeping current
 `ops update` fetches the published build and checks its SHA-256; `ops uninstall [--purge]` removes the MCP registration, hooks and autostart. `ops status` shows every session, open ask and peer at once.
 
@@ -29,3 +32,4 @@ bun run build           # single-file binaries + SHA256SUMS into dist/
 - `test/`: tests (`bun test`).
 - `scripts/build.ts`: cross-compiled binaries for windows-x64, darwin-arm64, darwin-x64, linux-x64.
 - `scripts/site.ts`, `sites/ops-site/`: the ops.vlerp.dev Worker (page, llms.txt, installers, binaries).
+- `src/code.ts`: the code index and search. Store at `~/.ops/code.db` (override with `OPS_CODE_DB`); tree-sitter grammars are embedded in the binary.

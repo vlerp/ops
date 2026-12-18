@@ -6,6 +6,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { homedir, hostname, platform } from "node:os";
 import { join, dirname, resolve, basename } from "node:path";
+import { cmdCode, isCodeError } from "./code.ts";
 import { randomUUID, timingSafeEqual, createHmac, createHash, createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 
 const OPS_DIR = resolve(dirname(import.meta.path), "..");
@@ -21,7 +22,7 @@ function saveMachine(m: any) {
   mkdirSync(dirname(MACHINE_FILE), { recursive: true });
   writeFileSync(MACHINE_FILE, JSON.stringify(m, null, 2) + "\n");
 }
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 const HOME_OPS = dirname(DB_PATH);
 const KINDS = ["handoff", "request", "verdict", "note"];
 
@@ -1030,12 +1031,17 @@ You have a session name (see whoami); other sessions send to it. Use these tools
 - Questions and approvals for the user go through ask, never through send. The user answers in whichever session they are typing in.
 - Open asks from any session are added to your context when the user types. Mention them. When the user answers one in their own words ("yes to #4", "merge it"), call answer with what they said. Never answer an ask on your own judgment.
 - Shared facts across sessions: mem_get / mem_set. Landings and gate results: event.
-- To start another session: if the app you run in gives you a tool that opens terminal tabs or shells, call open with print: true and run the line it returns in a new tab from that tool. Otherwise call open.`;
+- To start another session: if the app you run in gives you a tool that opens terminal tabs or shells, call open with print: true and run the line it returns in a new tab from that tool. Otherwise call open.
+Code: to find your way around a codebase, use the ops code tools before reading files. find_symbol, who_calls and explain_module answer from an index of committed TS/JS (and .md headings) and return file:line ranges; search_concept finds code by meaning. grep (ripgrep, grouped and capped) and files cover everything else, including uncommitted edits. Then Read only the line ranges they return, with offset and limit. Do not run find, ls -R or whole-file reads to explore. Each tool takes root for a folder other than the project.`;
 
 const S = (props: Record<string, any> = {}, required: string[] = []) => ({ type: "object", properties: props, required });
 const str = (description: string) => ({ type: "string", description });
 const num = (description: string) => ({ type: "number", description });
 const bool = (description: string) => ({ type: "boolean", description });
+
+const SCOPE = { type: "string", enum: ["worktree", "repo", "all"], description: "worktree (default), every worktree of this repo, or every indexed repo" };
+const ROOT_ARG = str("folder to work in; default the project");
+const codeOpts = (a: any) => [...(a.scope ? ["--scope", a.scope] : []), ...(a.n ? ["-n", String(a.n)] : []), ...(a.root ? ["--root", a.root] : [])];
 
 const TOOLS: { name: string; description: string; inputSchema: any; argv: (a: any) => string[] | Promise<string[]> }[] = [
   { name: "whoami", description: "This session's name and the other live sessions.", inputSchema: S(), argv: () => ["__whoami"] },
@@ -1064,6 +1070,20 @@ const TOOLS: { name: string; description: string; inputSchema: any; argv: (a: an
   { name: "down", description: "Stop services ops started.", inputSchema: S({ project: str("slug") }), argv: (a) => ["down", ...(a.project ? [a.project] : [])] },
   { name: "model", description: "Run a local model on a prompt file; returns the output file path.", inputSchema: S({ name: str("model name"), prompt_file: str("path") }, ["name", "prompt_file"]), argv: (a) => ["model", a.name, a.prompt_file] },
   { name: "sync", description: "Sync with peer machines and the shared folder now.", inputSchema: S(), argv: () => ["sync"] },
+  { name: "find_symbol", description: "Where a function, class, method, interface, type, enum or module constant is defined: file:start-end, exported or not, how many files reference it, a one-line file summary. Exact name first, then substring. TS/JS at committed HEAD.", inputSchema: S({ name: str("symbol name"), kind: { type: "string", enum: ["function", "class", "method", "interface", "type", "enum", "const"] }, scope: SCOPE, n: num("max results, default 20"), root: ROOT_ARG }, ["name"]),
+    argv: (a) => ["code", "find", a.name, ...(a.kind ? ["--kind", a.kind] : []), ...codeOpts(a)] },
+  { name: "who_calls", description: "Call sites of a function or method (name or Owner.method), grouped by file with the calling function and line, and how each file gets it (import or local def). Name match, no type resolution.", inputSchema: S({ symbol: str("name or Owner.method"), scope: SCOPE, n: num("max call sites, default 40"), root: ROOT_ARG }, ["symbol"]),
+    argv: (a) => ["code", "calls", a.symbol, ...codeOpts(a)] },
+  { name: "explain_module", description: "A file: summary, exports, top-level defs with line ranges, imports, and which files import it. A folder: its indexed files with one-line summaries. Use before reading a file.", inputSchema: S({ path: str("file or folder, relative to the project"), root: ROOT_ARG }, ["path"]),
+    argv: (a) => ["code", "explain", a.path, ...codeOpts(a)] },
+  { name: "search_concept", description: "Find code by what it does, in plain words. Uses embeddings when a local embedding model is up, else matches paths, header comments and exported names.", inputSchema: S({ query: str("what you are looking for"), scope: SCOPE, n: num("max results, default 10"), root: ROOT_ARG }, ["query"]),
+    argv: (a) => ["code", "search", a.query, ...codeOpts(a)] },
+  { name: "recent_changes", description: "Recent commits touching a file or folder, with the line ranges each changed.", inputSchema: S({ path: str("file or folder; default the whole project"), n: num("commits, default 10"), root: ROOT_ARG }),
+    argv: (a) => ["code", "changes", a.path || ".", ...codeOpts(a)] },
+  { name: "grep", description: "Search file contents with ripgrep (respects .gitignore; sees uncommitted edits). Output is grouped per file with line numbers and capped, so prefer it to running rg or grep yourself.", inputSchema: S({ pattern: str("regex (or literal with fixed)"), path: str("folder or file to search; default the project"), glob: str("file filter, e.g. *.ts or src/**/*.go"), fixed: bool("literal string, not regex"), ignore_case: bool("case-insensitive (default: smart case)"), context: num("lines of context, 0-5"), n: num("max matching lines shown, default 100"), root: ROOT_ARG }, ["pattern"]),
+    argv: (a) => ["code", "grep", a.pattern, ...(a.path ? [a.path] : []), ...(a.glob ? ["--glob", a.glob] : []), ...(a.fixed ? ["-F"] : []), ...(a.ignore_case ? ["-i"] : []), ...(a.context ? ["-C", String(a.context)] : []), ...codeOpts(a)] },
+  { name: "files", description: "List files (respects .gitignore), grouped by folder. Use instead of find or ls -R.", inputSchema: S({ glob: str("filter, e.g. *.test.ts or docs/**"), path: str("folder; default the project"), n: num("max files, default 400"), root: ROOT_ARG }),
+    argv: (a) => ["code", "files", ...(a.glob ? [a.glob] : []), ...(a.path ? ["--in", a.path] : []), ...codeOpts(a)] },
 ];
 
 async function capture(fn: () => any): Promise<{ text: string; isError: boolean }> {
@@ -1288,10 +1308,12 @@ const HELP = `ops ${VERSION}: coordination for Claude Code sessions. Usually Cla
   projects   ops init <slug>   ops start <slug>   ops up|ps|down [slug] [--only name]   ops model <name> <prompt-file>
   machines   ops machine init [--name N] [--role R]   ops serve [--port 5299] | serve install|uninstall
              ops peer add|rm|list|secret   ops sync [--full]   ops join <shared-folder>   (send to name@machine)
+  code       ops code find|calls|explain|search|changes|grep|files ...   ops code index|hooks install|status   (ops code help)
   claude     ops mcp install [--scope user|project]   ops mcp (the stdio server)   ops hook prompt|stop
   install    ops update [--check]   ops uninstall [--purge]   ops version
 any command: --as <session> acts as that session
-env: OPS_TAB (session name), OPS_DB (store, default ~/.ops/ops.db), OPS_ROOT (projects root), OPS_MODEL_URL, OPS_NOTIFY=0`;
+env: OPS_TAB (session name), OPS_DB (store, default ~/.ops/ops.db), OPS_ROOT (projects root), OPS_MODEL_URL, OPS_NOTIFY=0,
+     OPS_CODE_DB (code index), OPS_EMBED_URL / OPS_EMBED_MODEL / OPS_EMBED=0 (embeddings), OPS_SUM_MODEL (file summaries)`;
 
 async function dispatch(cmd: string | undefined, rest: string[]) {
   switch (cmd) {
@@ -1313,6 +1335,7 @@ async function dispatch(cmd: string | undefined, rest: string[]) {
     case "ps": return cmdPs(rest);
     case "down": return cmdDown(rest);
     case "model": return cmdModel(rest);
+    case "code": return cmdCode(rest, { home: HOME_OPS, self: selfCommand() }).catch((e) => { if (isCodeError(e)) die(e.message); throw e; });
     case "open": return cmdOpen(rest);
     case "join": return cmdJoin(rest);
     case "sync": return cmdSync(rest);
